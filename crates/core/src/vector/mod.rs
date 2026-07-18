@@ -48,6 +48,7 @@
 //! let similarity = cosine_similarity(&embedding, &query).unwrap();
 //! ```
 
+pub mod lvq4x8;
 pub mod ops;
 pub mod rabitq;
 pub mod simd;
