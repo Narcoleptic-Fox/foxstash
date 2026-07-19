@@ -123,6 +123,9 @@ struct QueryPrep<'a> {
     rabitq: Option<&'a crate::vector::rabitq::PreparedQuery>,
     turboquant: Option<&'a crate::vector::turboquant::PreparedQuery>,
     turborabit: Option<&'a crate::vector::turborabit::PreparedQuery>,
+    /// LVQ4x8's per-query constants (`⟨q,μ⟩`, `Σq`) — `Copy`, so held by value. `Some` only under
+    /// `Storage::Lvq4x8`; the fused distance folds these in so the per-node work is two SIMD dots.
+    lvq4x8: Option<crate::vector::lvq4x8::FusedQuery>,
 }
 
 /// Per-query scratch space: the visited bitset and the two heaps.
@@ -2426,11 +2429,14 @@ impl HNSWIndex {
         let rq_prepared = self.prepare_rabitq_query(query);
         let tq_prepared = self.prepare_turboquant_query(query);
         let tr_prepared = self.prepare_turborabit_query(query);
+        // `self.lvq4x8` is `Some` only under `Storage::Lvq4x8`, so this is `None` elsewhere.
+        let lvq_prepared = self.lvq4x8.as_ref().map(|q| q.prepare_fused(query));
         let qprep = QueryPrep {
             norm: query_norm,
             rabitq: rq_prepared.as_ref(),
             turboquant: tq_prepared.as_ref(),
             turborabit: tr_prepared.as_ref(),
+            lvq4x8: lvq_prepared,
         };
 
         let entry_point = self.entry_point.unwrap();
@@ -2474,11 +2480,16 @@ impl HNSWIndex {
                     .lvq4x8
                     .as_ref()
                     .expect("Storage::Lvq4x8 rerank requires a fitted codebook");
+                let fused = qprep.lvq4x8.as_ref();
                 for entry in found.iter_mut() {
                     let code = &self.lvq4x8_codes[entry.1];
                     entry.0 = match self.config.metric {
                         DistanceMetric::L2 => q.rerank_l2_sq(query, code),
-                        DistanceMetric::Cosine => (1.0 - q.rerank_dot(query, code)).clamp(0.0, 2.0),
+                        DistanceMetric::Cosine => {
+                            let prep =
+                                fused.expect("Storage::Lvq4x8 rerank requires prepare_fused");
+                            (1.0 - q.fused_rerank_dot(query, prep, code)).clamp(0.0, 2.0)
+                        }
                     };
                 }
             } else {
@@ -2714,6 +2725,8 @@ impl HNSWIndex {
             rabitq: rq_prepared.as_ref(),
             turboquant: tq_prepared.as_ref(),
             turborabit: tr_prepared.as_ref(),
+            // Insert path never runs under Lvq4x8 (bulk-build-only; add() is rejected).
+            lvq4x8: None,
         };
         let mut ctx = SearchContext::new(self.len());
 
@@ -3233,7 +3246,16 @@ impl HNSWIndex {
             let code = &self.lvq4x8_codes[node_id];
             return match self.config.metric {
                 DistanceMetric::L2 => q.rerank_l2_sq(query, code),
-                DistanceMetric::Cosine => (1.0 - q.rerank_dot(query, code)).clamp(0.0, 2.0),
+                DistanceMetric::Cosine => {
+                    // Fused SIMD dot: the per-node work is two integer-code dots, with ⟨q,μ⟩ and
+                    // Σq folded in from `qprep.lvq4x8` (computed once per query). Numerically equal
+                    // to `rerank_dot` (see `fused_matches_naive`).
+                    let prep = qprep
+                        .lvq4x8
+                        .as_ref()
+                        .expect("Storage::Lvq4x8 traversal requires prepare_fused");
+                    (1.0 - q.fused_rerank_dot(query, prep, code)).clamp(0.0, 2.0)
+                }
             };
         }
 
@@ -4297,6 +4319,7 @@ mod tests {
             rabitq: None,
             turboquant: None,
             turborabit: None,
+            lvq4x8: None,
         };
         let candidates = index.search_layer(&[1.0, 0.0], &[0], 66, 0, &mut ctx, &qprep);
         assert!(
@@ -5576,6 +5599,7 @@ mod tests {
                 rabitq: None,
                 turboquant: None,
                 turborabit: Some(&prep),
+                lvq4x8: None,
             };
             for node_id in 0..index.len() {
                 let packed = index.distance_to_node(&query, node_id, &qprep);
@@ -5630,6 +5654,7 @@ mod tests {
                 rabitq: None,
                 turboquant: Some(&prep),
                 turborabit: None,
+                lvq4x8: None,
             };
             for node_id in 0..index.len() {
                 let packed = index.distance_to_node(&query, node_id, &qprep);
