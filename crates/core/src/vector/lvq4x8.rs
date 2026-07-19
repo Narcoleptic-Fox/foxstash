@@ -188,6 +188,41 @@ impl Lvq4x8Quantizer {
             })
             .sum()
     }
+
+    /// Precompute the per-query constants for [`Self::fused_rerank_dot`]. The centroid is shared by
+    /// every vector, so `⟨q, μ⟩` and `Σ q` are query-global — computed once, reused across all node
+    /// visits instead of being folded into each per-node dot.
+    pub fn prepare_fused(&self, query: &[f32]) -> FusedQuery {
+        FusedQuery {
+            q_dot_centroid: query.iter().zip(&self.centroid).map(|(&q, &c)| q * c).sum(),
+            q_sum: query.iter().sum(),
+        }
+    }
+
+    /// `⟨query, full reconstruction⟩` via the decomposition
+    /// `⟨q,μ⟩ + (min1+min2)·Σq + step1·⟨q,code1⟩ + step2·⟨q,code2⟩`.
+    ///
+    /// The two integer-code dots are the ONLY per-node work and run through the SIMD
+    /// [`byte_uint_dot_simd`](crate::vector::simd::byte_uint_dot_simd) kernel; everything else is
+    /// O(1). Numerically equal to [`Self::rerank_dot`] (`fused_matches_naive` guards it). This is
+    /// the hot kernel the arena-packed layout will call — the per-vector affine folds out of the
+    /// sum, so the vectorized part touches only the raw codes.
+    pub fn fused_rerank_dot(&self, query: &[f32], prep: &FusedQuery, code: &Lvq4x8Code) -> f32 {
+        let d1 = crate::vector::simd::byte_uint_dot_simd(query, &code.code1);
+        let d2 = crate::vector::simd::byte_uint_dot_simd(query, &code.code2);
+        prep.q_dot_centroid
+            + (code.min1 + code.min2) * prep.q_sum
+            + code.step1 * d1
+            + code.step2 * d2
+    }
+}
+
+/// Per-query constants for [`Lvq4x8Quantizer::fused_rerank_dot`] — `⟨q, μ⟩` and `Σ q`, both
+/// query-global because the centroid is shared across the corpus.
+#[derive(Debug, Clone, Copy)]
+pub struct FusedQuery {
+    q_dot_centroid: f32,
+    q_sum: f32,
 }
 
 #[cfg(test)]
@@ -335,5 +370,29 @@ mod tests {
         let c = q.encode(&vec![0.3f32; 32]);
         assert!(q.reconstruct(&c).iter().all(|x| x.is_finite()));
         assert!(q.rerank_dot(&vec![1.0; 32], &c).is_finite());
+    }
+
+    #[test]
+    fn fused_matches_naive() {
+        // The fused decomposition (per-query ⟨q,μ⟩ + Σq, per-node two integer dots via the SIMD
+        // kernel) must equal the naive per-dim rerank_dot. This is the correctness gate the future
+        // arena-packed hot path rests on — two implementations of one number that must agree.
+        let data = synth(300, 768); // 768-d exercises the AVX-512 32-wide path + tail
+        let q = Lvq4x8Quantizer::fit(&data);
+        for query in synth(15, 768).iter() {
+            let prep = q.prepare_fused(query);
+            for v in &data {
+                let c = q.encode(v);
+                let fused = q.fused_rerank_dot(query, &prep, &c);
+                let naive = q.rerank_dot(query, &c);
+                // Combined abs+rel bound: f32 reassociation over 768 cancelling terms leaves
+                // ~1e-5 noise, while any real decomposition error (dropped Σq term, swapped step,
+                // wrong sign) is O(1e-2)+ — this sits safely between the two.
+                assert!(
+                    (fused - naive).abs() <= 1e-3 + 1e-4 * naive.abs(),
+                    "fused {fused} vs naive {naive}"
+                );
+            }
+        }
     }
 }
