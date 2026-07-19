@@ -672,9 +672,30 @@ impl HNSWConfig {
     ///   `rerank_candidates = 0`: **drop the retained f32 entirely** — ~4.5× less vector storage
     ///   and no rerank pass, for ~0.3 recall points.
     /// - **Hostile corpus** (cone, dominance `≥ 0.3`): sign codes are blind and even SQ8 no-rerank
-    ///   caps ~0.974 (nomic-768) — the f32 rerank buys the last ~2 points and nothing cheaper
-    ///   recovers them, while TurboRabit's high-variance *estimator* collapses to ~0.76 without it.
-    ///   Pick `TurboRabit` at the recommended bit budget (2–4) **with** reranking on.
+    ///   caps ~0.974 (nomic-768) — the rerank pass buys the last ~2 points and nothing cheaper
+    ///   recovers them. Pick `SQ8` **with** reranking on.
+    ///
+    /// So the predictor's real job is **"does this corpus need reranking?"**, not "which
+    /// quantizer?" — SQ8 navigates both distributions well, and only the rerank decision flips.
+    ///
+    /// # Why SQ8 on hostile data, not TurboRabit
+    ///
+    /// This branch used to pick `TurboRabit`. The 2026-07-18 VIBE sweep (coco/nomic-768, m=16)
+    /// contradicted it on every axis:
+    ///
+    /// | | QPS@≥0.99 | index MB | max recall |
+    /// |---|---|---|---|
+    /// | `SQ8` | **2,284** | **2,061** | **0.9977** |
+    /// | `TurboRabit` | 1,418 | 2,767 | 0.9948 |
+    ///
+    /// TurboRabit is also the more fragile default: its high-variance *estimator* collapses to
+    /// ~0.76 with reranking off, where SQ8 degrades gracefully to ~0.974.
+    ///
+    /// ⚠️ The old TurboRabit choice came from an `m=32` arm no longer in the sweep grid, and this
+    /// re-derivation rests on `m=16` data only — a full-grid (`m ∈ {16, 32}`) coco re-run is the
+    /// check. `TurboRabit` stays available explicitly and still wins *narrowly* on friendly data
+    /// (gooaq 1,950 vs 1,834 QPS@≥0.99); it is simply not the robust blind default, losing ~38%
+    /// on hostile.
     ///
     /// The 0.3 threshold is calibrated on two embedders (distilroberta ≈0.07, nomic ≈1.9), so the
     /// middle band is interpolated — treat it as provisional. `rerank_candidates` is only forced
@@ -683,17 +704,15 @@ impl HNSWConfig {
     /// encode. A few thousand sample vectors is plenty.
     pub fn with_auto_storage(mut self, sample: &[Vec<f32>]) -> Self {
         let dominance = crate::vector::turborabit::centroid_dominance(sample);
+        // One storage, two rerank decisions — see the table above: SQ8 wins hostile outright and
+        // is within ~6% on friendly, so it is the robust choice on both sides of the threshold.
+        self.storage = Storage::SQ8;
         if dominance < 0.3 {
-            // Friendly: SQ8 reconstruction is near-lossless without reranking — go memory-optimal.
-            self.storage = Storage::SQ8;
+            // Friendly: near-lossless on its own — go memory-optimal, drop the retained f32.
             self.rerank_candidates = 0;
-        } else {
-            // Hostile: the recall genuinely needs f32 reranking; bits scale with hostility.
-            self.storage = Storage::TurboRabit;
-            self.rabit_bits = crate::vector::turborabit::recommend_turborabit_bits(sample);
-            if self.rerank_candidates == 0 {
-                self.rerank_candidates = Self::default().rerank_candidates;
-            }
+        } else if self.rerank_candidates == 0 {
+            // Hostile: the last ~2 recall points genuinely need the rerank pass.
+            self.rerank_candidates = Self::default().rerank_candidates;
         }
         self
     }
@@ -5790,11 +5809,17 @@ mod tests {
             ..Default::default()
         }
         .with_auto_storage(&cone);
-        assert_eq!(auto.storage, Storage::TurboRabit);
-        assert_eq!(auto.rabit_bits, 4, "cone corpus should auto-pick max bits");
+        // SQ8 both sides: the predictor gates RERANK, not the quantizer. On hostile data SQ8 beat
+        // TurboRabit on QPS, memory and recall ceiling in the 2026-07-18 sweep — see
+        // `with_auto_storage`.
+        assert_eq!(
+            auto.storage,
+            Storage::SQ8,
+            "hostile corpus should pick SQ8 (beats TurboRabit on QPS, MB and ceiling)"
+        );
         assert!(
             auto.rerank_candidates > 0,
-            "hostile corpus must enable f32 rerank (recall needs it)"
+            "hostile corpus must enable reranking (the last ~2 recall points need it)"
         );
 
         // Friendly corpus: centred at ~0, spread residuals (low centroid dominance) → auto goes
