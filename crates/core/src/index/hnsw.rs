@@ -709,11 +709,14 @@ impl HNSWConfig {
     /// | 2026-07-18 | 2,284 | 1,418 | SQ8 |
     /// | 2026-07-19 | 2,331 | **2,411** | TurboRabit |
     ///
-    /// Nothing relevant changed between them — `F32`'s recall ceiling moved too (0.9988 → 0.9999),
-    /// and no code on its path was touched. That is the **parallel builder's non-determinism**: it
-    /// is not reproducible even at a fixed seed, and the graph-to-graph spread is *larger than the
-    /// difference between the storage modes*. Any single-build ranking of these two is noise.
-    /// See `docs/lessons/variance-bigger-than-the-effect` in the KB.
+    /// Nothing changed between them. `QPS@≥0.99` is a **maximum over a threshold-filtered set** —
+    /// "best QPS among operating points with recall ≥ 0.99" — so it is a *step function* of recall
+    /// at the cutoff. TurboRabit's `ef=200` point sat at 0.9872 on the first run and 0.9954 on the
+    /// second; below the line the metric falls back to the slow `ef=500` point (1,418), above it
+    /// the fast point qualifies (2,411). A 0.008 recall wobble, a 1.7× reported difference, and
+    /// nothing about the system actually faster. Measured build-to-build spread is only ~0.08%
+    /// recall, so the wobble is ordinary noise — the *metric* amplified it.
+    /// See `docs/lessons/threshold-cliff` in the KB.
     ///
     /// So the choice rests on **reproducible mechanism** instead:
     ///
@@ -5925,10 +5928,10 @@ mod tests {
         }
         .with_auto_storage(&cone);
         // SQ8 both sides: the predictor gates RERANK, not the quantizer. NOT because SQ8 is faster
-        // — on QPS the two are inside the parallel builder's graph-to-graph noise, which two builds
-        // of the identical config showed inverting the ranking. SQ8 because it is the only mode
-        // that degrades gracefully with reranking OFF, so it can serve both branches. See
-        // `with_auto_storage`.
+        // — the QPS@≥0.99 ranking that once said so was a threshold-cliff artifact (an operating
+        // point crossing the 0.99 cutoff moves the reported number 1.7× while nothing gets faster).
+        // SQ8 because it is the only mode that degrades gracefully with reranking OFF, so it can
+        // serve both branches. See `with_auto_storage`.
         assert_eq!(
             auto.storage,
             Storage::SQ8,
