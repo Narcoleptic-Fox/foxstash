@@ -595,6 +595,26 @@ pub enum Storage {
     Lvq4x8,
 }
 
+impl Storage {
+    /// Whether reranking under this mode needs the retained full-precision vectors (`full`).
+    ///
+    /// True for every mode whose rerank rescores against f32 — `SQ8`, `RaBitQ`, `TurboQuant`,
+    /// `TurboRabit`. False for:
+    ///
+    /// - [`Storage::F32`], which never reranks (the walk is already exact), and
+    /// - [`Storage::Lvq4x8`], whose **8-bit residual code *is* the rerank representation** — it
+    ///   retains no f32 at all and reranks perfectly well without it.
+    ///
+    /// This distinction exists because "`full` is empty" and "cannot rerank" were the same
+    /// statement until LVQ4x8, and code that conflated them rejected a legal configuration:
+    /// `set_rerank_candidates` returned `FullPrecisionDropped` on every LVQ4x8 index, which killed
+    /// the whole arm on its first query group in the 2026-07-19 sweep.
+    #[inline]
+    fn rerank_needs_full(self) -> bool {
+        !matches!(self, Storage::F32 | Storage::Lvq4x8)
+    }
+}
+
 impl Default for HNSWConfig {
     fn default() -> Self {
         let m = 32; // Match instant-distance for good recall
@@ -1408,7 +1428,10 @@ impl HNSWIndex {
     /// codebase keeps shipping. Lowering to 0, or any value on an index that kept its vectors,
     /// is fine.
     pub fn set_rerank_candidates(&mut self, n: usize) -> Result<()> {
-        if n > 0 && self.config.storage != Storage::F32 && self.full.is_empty() && !self.is_empty()
+        if n > 0
+            && self.config.storage.rerank_needs_full()
+            && self.full.is_empty()
+            && !self.is_empty()
         {
             return Err(crate::RagError::FullPrecisionDropped);
         }
@@ -2556,10 +2579,16 @@ impl HNSWIndex {
                         DistanceMetric::Cosine => {
                             let prep =
                                 fused.expect("Storage::Lvq4x8 rerank requires prepare_fused");
-                            let dot = q.fused_rerank_dot_raw(
-                                query, prep, min1, step1, min2, step2, c1, c2,
-                            );
-                            (1.0 - dot).clamp(0.0, 2.0)
+                            let norm_b = self.get_norm(entry.1);
+                            if qprep.norm == 0.0 || norm_b == 0.0 {
+                                1.0
+                            } else {
+                                // Norm-composed, same as the walk — see `distance_to_node`.
+                                let dot = q.fused_rerank_dot_raw(
+                                    query, prep, min1, step1, min2, step2, c1, c2,
+                                );
+                                1.0 - (dot / (qprep.norm * norm_b)).clamp(-1.0, 1.0)
+                            }
                         }
                     };
                 }
@@ -3319,8 +3348,20 @@ impl HNSWIndex {
                         .lvq4x8
                         .as_ref()
                         .expect("Storage::Lvq4x8 traversal requires prepare_fused");
+                    let norm_b = self.get_norm(node_id);
+                    if qprep.norm == 0.0 || norm_b == 0.0 {
+                        return 1.0;
+                    }
+                    // Compose the dot with the norms — the codes are a metric-agnostic
+                    // RECONSTRUCTION, so cosine here is a genuine dot divided by ‖q‖‖v‖, exactly
+                    // as `SQ8` does. `1 − ⟨q, recon⟩` on its own ranks by DOT, which coincides
+                    // with cosine only when every candidate shares a norm. On unit-normalized
+                    // corpora (coco, gooaq) that looked perfect; on unnormalized input it returned
+                    // a completely wrong neighbour set — the same class as the bug where the
+                    // quantized walks silently ignored `config.metric`.
                     let dot = q.fused_rerank_dot_raw(query, prep, min1, step1, min2, step2, c1, c2);
-                    (1.0 - dot).clamp(0.0, 2.0)
+                    let similarity = (dot / (qprep.norm * norm_b)).clamp(-1.0, 1.0);
+                    1.0 - similarity
                 }
             };
         }
@@ -4670,6 +4711,70 @@ mod tests {
         assert!(
             format!("{err}").contains("does not support incremental add"),
             "expected a clear bulk-build-only error, got: {err}"
+        );
+    }
+
+    /// LVQ4x8 reranks off its 8-bit residual, not retained f32 — so the query-time rerank knob must
+    /// WORK on it, despite `full` being empty by design.
+    ///
+    /// This is the test that was missing. The build/search/snapshot tests all passed while
+    /// `set_rerank_candidates` rejected every LVQ4x8 index with `FullPrecisionDropped` (the guard
+    /// read "`full` is empty" as "cannot rerank"), and the 2026-07-19 VIBE sweep died on the arm's
+    /// first query group. Nothing in the suite drove the knob VIBE drives.
+    #[test]
+    fn lvq4x8_accepts_rerank_candidates_without_retained_f32() {
+        let base: Vec<Vec<f32>> = (0..300)
+            .map(|i| {
+                let t = i as f32 * 0.017;
+                (0..32).map(|d| (t + d as f32 * 0.13).sin()).collect()
+            })
+            .collect();
+        let mut index = HNSWIndex::build_parallel(
+            base.clone(),
+            HNSWConfig {
+                metric: DistanceMetric::Cosine,
+                storage: Storage::Lvq4x8,
+                rerank_candidates: 50,
+                seed: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(index.full.is_empty(), "LVQ4x8 must retain no f32");
+
+        // The knob VIBE turns between query groups. Must succeed, not FullPrecisionDropped.
+        index
+            .set_rerank_candidates(200)
+            .expect("LVQ4x8 reranks on its residual code — raising the pool must be allowed");
+        assert_eq!(index.rerank_candidates(), 200);
+        index
+            .set_rerank_candidates(0)
+            .expect("lowering is always fine");
+
+        // And it must still return sane results with the pool re-raised.
+        index.set_rerank_candidates(100).expect("re-raise");
+        let hits = index.search(&base[7], 5).expect("search");
+        assert_eq!(
+            hits[0].id, "7",
+            "self-retrieval after re-setting the rerank pool"
+        );
+
+        // The modes that genuinely need f32 must still be rejected — the guard is narrowed, not removed.
+        let mut sq8 = HNSWIndex::build_parallel(
+            base,
+            HNSWConfig {
+                metric: DistanceMetric::Cosine,
+                storage: Storage::SQ8,
+                rerank_candidates: 0, // drops f32
+                seed: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(
+                sq8.set_rerank_candidates(64),
+                Err(crate::RagError::FullPrecisionDropped)
+            ),
+            "SQ8 with f32 dropped must still refuse"
         );
     }
 
