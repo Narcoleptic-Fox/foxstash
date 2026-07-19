@@ -208,12 +208,83 @@ impl Lvq4x8Quantizer {
     /// the hot kernel the arena-packed layout will call — the per-vector affine folds out of the
     /// sum, so the vectorized part touches only the raw codes.
     pub fn fused_rerank_dot(&self, query: &[f32], prep: &FusedQuery, code: &Lvq4x8Code) -> f32 {
-        let d1 = crate::vector::simd::byte_uint_dot_simd(query, &code.code1);
-        let d2 = crate::vector::simd::byte_uint_dot_simd(query, &code.code2);
-        prep.q_dot_centroid
-            + (code.min1 + code.min2) * prep.q_sum
-            + code.step1 * d1
-            + code.step2 * d2
+        self.fused_rerank_dot_raw(
+            query,
+            prep,
+            code.min1,
+            code.step1,
+            code.min2,
+            code.step2,
+            &code.code1,
+            &code.code2,
+        )
+    }
+
+    /// Same fused decomposition as [`Self::fused_rerank_dot`], but taking the per-vector affine and
+    /// the two (unpacked, one-per-byte) code slices directly — so a flat/arena-packed layout can
+    /// call it on a `&[u8]` view of a node's block with no per-visit [`Lvq4x8Code`] allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rerank_dot_raw(
+        &self,
+        query: &[f32],
+        prep: &FusedQuery,
+        min1: f32,
+        step1: f32,
+        min2: f32,
+        step2: f32,
+        code1: &[u8],
+        code2: &[u8],
+    ) -> f32 {
+        let d1 = crate::vector::simd::byte_uint_dot_simd(query, code1);
+        let d2 = crate::vector::simd::byte_uint_dot_simd(query, code2);
+        prep.q_dot_centroid + (min1 + min2) * prep.q_sum + step1 * d1 + step2 * d2
+    }
+
+    /// `‖query − full reconstruction‖²` from raw slices (the L2 sibling of
+    /// [`Self::fused_rerank_dot_raw`], for a flat/arena-packed caller). No SIMD fast path — L2 is
+    /// not the neural-embedding hot metric, and this keeps the mode correct under `L2` without a
+    /// second kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rerank_l2_sq_raw(
+        &self,
+        query: &[f32],
+        min1: f32,
+        step1: f32,
+        min2: f32,
+        step2: f32,
+        code1: &[u8],
+        code2: &[u8],
+    ) -> f32 {
+        (0..self.centroid.len())
+            .map(|d| {
+                let recon = self.centroid[d]
+                    + min1
+                    + code1[d] as f32 * step1
+                    + min2
+                    + code2[d] as f32 * step2;
+                let diff = query[d] - recon;
+                diff * diff
+            })
+            .sum()
+    }
+}
+
+impl Lvq4x8Code {
+    /// The per-vector affine `(min1, step1, min2, step2)` — for a flat/arena packer that lays the
+    /// code out itself. The byte layout lives with the packer (one source of truth), not here.
+    #[inline]
+    pub fn affine(&self) -> (f32, f32, f32, f32) {
+        (self.min1, self.step1, self.min2, self.step2)
+    }
+    /// The 4-bit primary codes, one value (`0..=15`) per byte.
+    #[inline]
+    pub fn code1(&self) -> &[u8] {
+        &self.code1
+    }
+    /// The 8-bit residual codes, one value per byte.
+    #[inline]
+    pub fn code2(&self) -> &[u8] {
+        &self.code2
     }
 }
 

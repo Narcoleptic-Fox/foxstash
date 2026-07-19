@@ -928,9 +928,11 @@ pub struct HNSWIndex {
     // === LVQ4x8 storage (None/empty unless Storage::Lvq4x8) ===
     /// Two-level LVQ codebook — just the corpus centroid; per-vector affines live in the codes.
     lvq4x8: Option<crate::vector::lvq4x8::Lvq4x8Quantizer>,
-    /// Per-node LVQ codes in a **parallel array** (node_id → code), the correctness-first layout.
-    /// Replaces both the arena vector block *and* the retained `full` f32 for this mode.
-    lvq4x8_codes: Vec<crate::vector::lvq4x8::Lvq4x8Code>,
+    /// Per-node LVQ codes, **flat-packed** contiguously (node_id → a `lvq_code_stride()`-byte
+    /// block: `[min1 step1 min2 step2][dim × code1][dim × code2]`, codes one-per-byte). One
+    /// sequential read per visit — no per-node heap `Vec` and no double pointer-chase. Replaces
+    /// both the arena vector block and the retained `full` f32 for this mode.
+    lvq4x8_codes: Vec<u8>,
 
     // === GRAPH STRUCTURE (layers >= 1 only) ===
     /// Connections above layer 0: `connections[node_id][layer]` → neighbours.
@@ -974,7 +976,10 @@ pub struct HNSWIndex {
 ///
 /// v3: `HNSWSnapshot` gained `lvq4x8` + `lvq4x8_codes` (for `Storage::Lvq4x8`) mid-struct, shifting
 /// the positional bincode layout — a v2 snapshot must be rejected, not misparsed.
-const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+///
+/// v4: `lvq4x8_codes` changed type from `Vec<Lvq4x8Code>` to a flat `Vec<u8>` (contiguous
+/// fixed-stride blocks) — different bincode encoding, so a v3 snapshot must be rejected.
+const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 
 /// The verbatim on-disk image behind [`HNSWIndex::snapshot_to_file`]. Every field is a direct
 /// clone of the corresponding `HNSWIndex` field except the two version stamps; `stride`, `hdr`
@@ -996,7 +1001,7 @@ struct HNSWSnapshot {
     turboquant: Option<crate::vector::turboquant::TurboQuantizer>,
     turborabit: Option<crate::vector::turborabit::TurboRabitQuantizer>,
     lvq4x8: Option<crate::vector::lvq4x8::Lvq4x8Quantizer>,
-    lvq4x8_codes: Vec<crate::vector::lvq4x8::Lvq4x8Code>,
+    lvq4x8_codes: Vec<u8>,
     ids: Vec<String>,
     contents: Vec<String>,
     /// `serde_json::Value` cannot ride bincode (its `Deserialize` is self-describing —
@@ -1681,6 +1686,33 @@ impl HNSWIndex {
         self.nodes[base] = count as u32;
     }
 
+    /// Byte stride of one node's flat LVQ4x8 code block:
+    /// `[min1 step1 min2 step2]` (4 × f32 = 16 B) + `dim`-byte code1 + `dim`-byte code2.
+    /// Codes are one value per byte (unpacked); density (nibble-packing code1) is a later lever.
+    #[inline]
+    fn lvq_code_stride(&self) -> usize {
+        16 + 2 * self.embedding_dim
+    }
+
+    /// A node's LVQ affine + the two code slices, straight out of the flat `lvq4x8_codes` buffer —
+    /// one contiguous read, no per-node allocation. The byte layout lives here, next to the packer
+    /// in [`Self::push_node`], so the two cannot drift.
+    #[inline]
+    fn lvq_code(&self, node_id: usize) -> (f32, f32, f32, f32, &[u8], &[u8]) {
+        let dim = self.embedding_dim;
+        let stride = self.lvq_code_stride();
+        let block = &self.lvq4x8_codes[node_id * stride..node_id * stride + stride];
+        let s = |o: usize| f32::from_le_bytes(block[o..o + 4].try_into().unwrap());
+        (
+            s(0),
+            s(4),
+            s(8),
+            s(12),
+            &block[16..16 + dim],
+            &block[16 + dim..16 + 2 * dim],
+        )
+    }
+
     /// Append a node block: zero neighbours, norm and vector filled in.
     ///
     /// Every construction path must go through this. The sequential builder previously
@@ -1797,11 +1829,22 @@ impl HNSWIndex {
             // is `lvq4x8_codes.len()` here because `push_node` is called in id order by every build
             // path, keeping the array index-aligned with the arena.
             Storage::Lvq4x8 => {
-                let q = self
+                // Encode (borrow of `self.lvq4x8` ends when `code` is returned), then flat-pack the
+                // block: [min1 step1 min2 step2][code1 bytes][code2 bytes]. Layout mirrors
+                // `lvq_code()`. `node_id` order is preserved by every build path, so the flat index
+                // stays aligned with the graph.
+                let code = self
                     .lvq4x8
                     .as_ref()
-                    .expect("Storage::Lvq4x8 requires fit_codebook to run before push_node");
-                self.lvq4x8_codes.push(q.encode(embedding));
+                    .expect("Storage::Lvq4x8 requires fit_codebook to run before push_node")
+                    .encode(embedding);
+                let (min1, step1, min2, step2) = code.affine();
+                self.lvq4x8_codes.reserve(self.lvq_code_stride());
+                for s in [min1, step1, min2, step2] {
+                    self.lvq4x8_codes.extend_from_slice(&s.to_le_bytes());
+                }
+                self.lvq4x8_codes.extend_from_slice(code.code1());
+                self.lvq4x8_codes.extend_from_slice(code.code2());
             }
         }
     }
@@ -2038,14 +2081,18 @@ impl HNSWIndex {
             turboquant: self.turboquant.clone(),
             turborabit: self.turborabit.clone(),
             lvq4x8: self.lvq4x8.clone(),
-            // Parallel code array follows the same node permutation as the arena blocks.
+            // Flat code buffer follows the same node permutation as the arena blocks, copied one
+            // fixed-stride block at a time (NOT byte-by-byte — this is a Vec<u8> of stride blocks).
             lvq4x8_codes: if self.lvq4x8_codes.is_empty() {
                 Vec::new()
             } else {
-                order
-                    .iter()
-                    .map(|&o| self.lvq4x8_codes[o].clone())
-                    .collect()
+                let cs = self.lvq_code_stride();
+                let mut packed = vec![0u8; n * cs];
+                for (new, &old) in order.iter().enumerate() {
+                    packed[new * cs..new * cs + cs]
+                        .copy_from_slice(&self.lvq4x8_codes[old * cs..old * cs + cs]);
+                }
+                packed
             },
             ids: permute(&self.ids),
             contents: permute(&self.contents),
@@ -2482,13 +2529,18 @@ impl HNSWIndex {
                     .expect("Storage::Lvq4x8 rerank requires a fitted codebook");
                 let fused = qprep.lvq4x8.as_ref();
                 for entry in found.iter_mut() {
-                    let code = &self.lvq4x8_codes[entry.1];
+                    let (min1, step1, min2, step2, c1, c2) = self.lvq_code(entry.1);
                     entry.0 = match self.config.metric {
-                        DistanceMetric::L2 => q.rerank_l2_sq(query, code),
+                        DistanceMetric::L2 => {
+                            q.rerank_l2_sq_raw(query, min1, step1, min2, step2, c1, c2)
+                        }
                         DistanceMetric::Cosine => {
                             let prep =
                                 fused.expect("Storage::Lvq4x8 rerank requires prepare_fused");
-                            (1.0 - q.fused_rerank_dot(query, prep, code)).clamp(0.0, 2.0)
+                            let dot = q.fused_rerank_dot_raw(
+                                query, prep, min1, step1, min2, step2, c1, c2,
+                            );
+                            (1.0 - dot).clamp(0.0, 2.0)
                         }
                     };
                 }
@@ -3231,30 +3283,25 @@ impl HNSWIndex {
         }
 
         // Under LVQ4x8 the walk ranks on the FULL 12-bit reconstruction (μ + 4-bit + 8-bit
-        // residual), read from the parallel `lvq4x8_codes` array. In this correctness-first
-        // parallel layout the node visit already loads the whole code object, so walking on the
-        // coarse stage-1 code buys nothing — walking on the full reconstruction gives f32-quality
-        // navigation while still retaining no f32. (The 4-bit-only walk, which the module's
-        // `walk_dot` exposes, is the memory/QPS win reserved for the future arena-packed layout,
-        // where stage 1 and stage 2 sit in separate cache lines.) Same cosine convention as
-        // TurboQuant: unit inputs ⇒ `1 − ⟨q, recon⟩` is cosine distance in [0, 2].
+        // residual), read as ONE contiguous block from the flat `lvq4x8_codes` buffer — no per-node
+        // heap Vec, no double pointer-chase. The per-node work is two SIMD integer-code dots
+        // (`fused_rerank_dot_raw`), with ⟨q,μ⟩ and Σq folded in from `qprep.lvq4x8` once per query.
+        // Same cosine convention as TurboQuant: unit inputs ⇒ `1 − ⟨q, recon⟩` ∈ [0, 2].
         if self.config.storage == Storage::Lvq4x8 {
             let q = self
                 .lvq4x8
                 .as_ref()
                 .expect("Storage::Lvq4x8 traversal requires a fitted codebook");
-            let code = &self.lvq4x8_codes[node_id];
+            let (min1, step1, min2, step2, c1, c2) = self.lvq_code(node_id);
             return match self.config.metric {
-                DistanceMetric::L2 => q.rerank_l2_sq(query, code),
+                DistanceMetric::L2 => q.rerank_l2_sq_raw(query, min1, step1, min2, step2, c1, c2),
                 DistanceMetric::Cosine => {
-                    // Fused SIMD dot: the per-node work is two integer-code dots, with ⟨q,μ⟩ and
-                    // Σq folded in from `qprep.lvq4x8` (computed once per query). Numerically equal
-                    // to `rerank_dot` (see `fused_matches_naive`).
                     let prep = qprep
                         .lvq4x8
                         .as_ref()
                         .expect("Storage::Lvq4x8 traversal requires prepare_fused");
-                    (1.0 - q.fused_rerank_dot(query, prep, code)).clamp(0.0, 2.0)
+                    let dot = q.fused_rerank_dot_raw(query, prep, min1, step1, min2, step2, c1, c2);
+                    (1.0 - dot).clamp(0.0, 2.0)
                 }
             };
         }
