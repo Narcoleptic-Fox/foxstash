@@ -46,6 +46,7 @@ fn main() {
         "sq8" => (Storage::SQ8, 3, 2),
         "turborabit4" => (Storage::TurboRabit, 4, 2),
         "turborabit3" => (Storage::TurboRabit, 3, 2),
+        "lvq4x8" => (Storage::Lvq4x8, 3, 2),
         other => panic!("unsupported STORAGE {other}"),
     };
     let mm: usize = env("M", "32").parse().unwrap();

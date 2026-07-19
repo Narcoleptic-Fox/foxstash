@@ -52,7 +52,9 @@ fn quantize_recon(v: &[f32], levels: u32, out: &mut [f32]) {
     }
     let step = span / (levels - 1) as f32;
     for (o, &x) in out.iter_mut().zip(v) {
-        let code = (((x - lo) / step) + 0.5).floor().clamp(0.0, (levels - 1) as f32);
+        let code = (((x - lo) / step) + 0.5)
+            .floor()
+            .clamp(0.0, (levels - 1) as f32);
         *o = lo + code * step;
     }
 }
@@ -60,7 +62,10 @@ fn quantize_recon(v: &[f32], levels: u32, out: &mut [f32]) {
 fn main() {
     let dir = std::env::var("VECS_DIR").expect("set VECS_DIR");
     let meta = std::fs::read_to_string(format!("{dir}/meta.txt")).expect("meta.txt");
-    let m: Vec<usize> = meta.split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let m: Vec<usize> = meta
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     let (n, dim, nq, gtk) = (m[0], m[1], m[2], m[3]);
     let k = 100usize;
 
@@ -75,7 +80,10 @@ fn main() {
         .map(|r| r.iter().take(k).map(|&i| i as usize).collect())
         .collect();
     assert_eq!(train.len(), n * dim);
-    println!("{}: {n} x {dim}, {nq} q (hostile probe)", dir.rsplit('/').next().unwrap());
+    println!(
+        "{}: {n} x {dim}, {nq} q (hostile probe)",
+        dir.rsplit('/').next().unwrap()
+    );
 
     // --- LVQ4x8 codebook: global centroid, then per-vector 4-bit + 8-bit residual ---
     let t0 = Instant::now();
@@ -88,8 +96,12 @@ fn main() {
     let mu: Vec<f32> = mu.iter().map(|s| (s / n as f64) as f32).collect();
 
     let mut xhat = vec![0f32; n * dim]; // full LVQ4x8 reconstruction, mu + recon4 + recon8
-    let (mut r, mut recon4, mut e, mut recon8) =
-        (vec![0f32; dim], vec![0f32; dim], vec![0f32; dim], vec![0f32; dim]);
+    let (mut r, mut recon4, mut e, mut recon8) = (
+        vec![0f32; dim],
+        vec![0f32; dim],
+        vec![0f32; dim],
+        vec![0f32; dim],
+    );
     let (mut mse4, mut mse8) = (0f64, 0f64); // reconstruction sanity: residual must shrink error
     for (i, row) in train.chunks_exact(dim).enumerate() {
         for d in 0..dim {
@@ -121,11 +133,15 @@ fn main() {
     // --- load the sq8, rerank=0 index (candidate source in quantized order) ---
     let snap = format!("{dir}/idx_sq8_M32_efc500_r0.snap");
     let t0 = Instant::now();
-    let mut index = HNSWIndex::snapshot_from_file(std::path::Path::new(&snap)).expect("load sq8 snap");
+    let mut index =
+        HNSWIndex::snapshot_from_file(std::path::Path::new(&snap)).expect("load sq8 snap");
     println!("loaded sq8 snapshot {:.1}s", t0.elapsed().as_secs_f64());
     index.set_ef_search(1000); // >= max POOL, so search() returns the true top-POOL of the beam
 
-    println!("\n{:>5} {:>10} {:>10} {:>10}", "POOL", "f32(gate)", "norr(gate)", "LVQ4x8");
+    println!(
+        "\n{:>5} {:>10} {:>10} {:>10}",
+        "POOL", "f32(gate)", "norr(gate)", "LVQ4x8"
+    );
     for pool in [200usize, 400, 800] {
         let (mut h_f32, mut h_norr, mut h_lvq) = (0usize, 0usize, 0usize);
         for (q, gtset) in queries.iter().zip(&truth) {
@@ -143,9 +159,13 @@ fn main() {
                 }
             }
             // gate: f32 rerank
-            h_f32 += top_k_hits(&cand, k, gtset, |id| dot(q, &train[id * dim..(id + 1) * dim]));
+            h_f32 += top_k_hits(&cand, k, gtset, |id| {
+                dot(q, &train[id * dim..(id + 1) * dim])
+            });
             // the answer: LVQ4x8 reconstruction rerank
-            h_lvq += top_k_hits(&cand, k, gtset, |id| dot(q, &xhat[id * dim..(id + 1) * dim]));
+            h_lvq += top_k_hits(&cand, k, gtset, |id| {
+                dot(q, &xhat[id * dim..(id + 1) * dim])
+            });
         }
         let denom = (nq * k) as f64;
         println!(
@@ -163,8 +183,17 @@ fn mse48_acc(acc: &mut f64, e: f32) {
 
 /// Rank candidate ids by `score` (desc = nearest for normalized dot), count how many of the
 /// top-k are in the ground-truth set.
-fn top_k_hits(cand: &[usize], k: usize, truth: &HashSet<usize>, score: impl Fn(usize) -> f32) -> usize {
+fn top_k_hits(
+    cand: &[usize],
+    k: usize,
+    truth: &HashSet<usize>,
+    score: impl Fn(usize) -> f32,
+) -> usize {
     let mut scored: Vec<(usize, f32)> = cand.iter().map(|&id| (id, score(id))).collect();
     scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    scored.iter().take(k).filter(|(id, _)| truth.contains(id)).count()
+    scored
+        .iter()
+        .take(k)
+        .filter(|(id, _)| truth.contains(id))
+        .count()
 }

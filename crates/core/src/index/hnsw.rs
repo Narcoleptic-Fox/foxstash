@@ -578,6 +578,18 @@ pub enum Storage {
     /// Correctness-first integration stores codes in a parallel array; arena-packing is the
     /// same later QPS optimization as TurboQuant's.
     TurboRabit,
+    /// LVQ4x8 — two-level locally-adaptive scalar quantization (see [`crate::vector::lvq4x8`]).
+    ///
+    /// Centroid-relative **4-bit** primary code for the walk + **8-bit residual** code for the
+    /// rerank, each per-vector-scaled. Unlike every other quantized mode, it retains **no** f32:
+    /// the final candidate pool is rescored against the 8-bit residual reconstruction, which on a
+    /// hostile distribution (nomic-768) tracks a true f32 rerank to within ~0.001 recall at ~2.67x
+    /// less cold storage (Phase 1, `docs/projects/foxstash/experiments.md`).
+    ///
+    /// Correctness-first integration: codes live in a parallel array (`lvq4x8_codes`), not the
+    /// arena, and the walk/rerank call the module's scalar distances directly. Arena packing +
+    /// a fused SIMD kernel are the QPS follow-up, exactly as TurboQuant/TurboRabit began.
+    Lvq4x8,
 }
 
 impl Default for HNSWConfig {
@@ -819,6 +831,9 @@ const fn vec_words(storage: Storage, dim: usize, quant_bits: usize) -> usize {
         // coordinate replaces the earlier B bit-plane passes. `quant_bits` no longer
         // affects the block size, only the values inside the slots.
         Storage::TurboRabit => 2 + nibble_words(dim),
+        // Codes live in the parallel `lvq4x8_codes` array, not the arena — the node block is
+        // header-only (adjacency + norm). Arena packing is the QPS follow-up.
+        Storage::Lvq4x8 => 0,
     }
 }
 
@@ -907,6 +922,13 @@ pub struct HNSWIndex {
     /// Codes are arena-packed per node as `[dtc_sq][f_rescale][B bit-planes]`.
     turborabit: Option<crate::vector::turborabit::TurboRabitQuantizer>,
 
+    // === LVQ4x8 storage (None/empty unless Storage::Lvq4x8) ===
+    /// Two-level LVQ codebook — just the corpus centroid; per-vector affines live in the codes.
+    lvq4x8: Option<crate::vector::lvq4x8::Lvq4x8Quantizer>,
+    /// Per-node LVQ codes in a **parallel array** (node_id → code), the correctness-first layout.
+    /// Replaces both the arena vector block *and* the retained `full` f32 for this mode.
+    lvq4x8_codes: Vec<crate::vector::lvq4x8::Lvq4x8Code>,
+
     // === GRAPH STRUCTURE (layers >= 1 only) ===
     /// Connections above layer 0: `connections[node_id][layer]` → neighbours.
     ///
@@ -946,7 +968,10 @@ pub struct HNSWIndex {
 /// crate-version bump, so a v1 snapshot's bincode layout no longer matches — it must be rejected
 /// cleanly here rather than deserialized into garbage (bincode read a stray byte as a bool and
 /// panicked with `InvalidBoolEncoding`).
-const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+///
+/// v3: `HNSWSnapshot` gained `lvq4x8` + `lvq4x8_codes` (for `Storage::Lvq4x8`) mid-struct, shifting
+/// the positional bincode layout — a v2 snapshot must be rejected, not misparsed.
+const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 /// The verbatim on-disk image behind [`HNSWIndex::snapshot_to_file`]. Every field is a direct
 /// clone of the corresponding `HNSWIndex` field except the two version stamps; `stride`, `hdr`
@@ -967,6 +992,8 @@ struct HNSWSnapshot {
     rabitq: Option<crate::vector::rabitq::RaBitQuantizer>,
     turboquant: Option<crate::vector::turboquant::TurboQuantizer>,
     turborabit: Option<crate::vector::turborabit::TurboRabitQuantizer>,
+    lvq4x8: Option<crate::vector::lvq4x8::Lvq4x8Quantizer>,
+    lvq4x8_codes: Vec<crate::vector::lvq4x8::Lvq4x8Code>,
     ids: Vec<String>,
     contents: Vec<String>,
     /// `serde_json::Value` cannot ride bincode (its `Deserialize` is self-describing —
@@ -1087,6 +1114,8 @@ impl HNSWIndex {
             rabitq: None,
             turboquant: None,
             turborabit: None,
+            lvq4x8: None,
+            lvq4x8_codes: Vec::new(),
             ids: Vec::new(),
             contents: Vec::new(),
             metadata: Vec::new(),
@@ -1194,6 +1223,14 @@ impl HNSWIndex {
                     ));
                 }
             }
+            // Centroid from the RAW embeddings (no unit-normalization) — this reproduces the
+            // Phase 1 probe exactly, which fit μ on raw normalized vectors and ranked by dot.
+            // The VIBE corpora are already unit vectors, so raw == normalized here; a caller
+            // passing unscaled cosine input would still rank correctly (1 − ⟨q,·⟩ is monotone in
+            // the dot for a fixed query), only the reported score magnitude would shift.
+            Storage::Lvq4x8 => {
+                self.lvq4x8 = Some(crate::vector::lvq4x8::Lvq4x8Quantizer::fit(embeddings));
+            }
         }
     }
 
@@ -1236,6 +1273,7 @@ impl HNSWIndex {
             Storage::RaBitQ => self.rabitq.is_some(),
             Storage::TurboQuant => self.turboquant.is_some(),
             Storage::TurboRabit => self.turborabit.is_some(),
+            Storage::Lvq4x8 => self.lvq4x8.is_some(),
         }
     }
 
@@ -1566,6 +1604,12 @@ impl HNSWIndex {
                 let start = node_id * self.embedding_dim;
                 &self.full[start..start + self.embedding_dim]
             }
+            // LVQ4x8 keeps no f32 and returns early in the walk/rerank, so this is off its path.
+            // `get_all_documents`/`requantize` would reach it — reconstruct via the codebook there
+            // rather than paying to retain f32. Experimental mode, not yet exposed to bindings.
+            Storage::Lvq4x8 => panic!(
+                "Storage::Lvq4x8 retains no exact f32 vectors; reconstruct via the lvq4x8 codebook"
+            ),
         }
     }
 
@@ -1745,6 +1789,17 @@ impl HNSWIndex {
                     self.full.extend_from_slice(embedding);
                 }
             }
+            // Parallel-array encode: the arena block is header-only (`vec_words == 0`), and there
+            // is NO retained f32 — the 8-bit residual code IS the rerank representation. `node_id`
+            // is `lvq4x8_codes.len()` here because `push_node` is called in id order by every build
+            // path, keeping the array index-aligned with the arena.
+            Storage::Lvq4x8 => {
+                let q = self
+                    .lvq4x8
+                    .as_ref()
+                    .expect("Storage::Lvq4x8 requires fit_codebook to run before push_node");
+                self.lvq4x8_codes.push(q.encode(embedding));
+            }
         }
     }
 
@@ -1846,6 +1901,8 @@ impl HNSWIndex {
             rabitq: None,
             turboquant: None,
             turborabit: None,
+            lvq4x8: None,
+            lvq4x8_codes: Vec::new(),
             ids: self.ids.clone(),
             contents: self.contents.clone(),
             metadata: self.metadata.clone(),
@@ -1977,6 +2034,16 @@ impl HNSWIndex {
             rabitq: self.rabitq.clone(),
             turboquant: self.turboquant.clone(),
             turborabit: self.turborabit.clone(),
+            lvq4x8: self.lvq4x8.clone(),
+            // Parallel code array follows the same node permutation as the arena blocks.
+            lvq4x8_codes: if self.lvq4x8_codes.is_empty() {
+                Vec::new()
+            } else {
+                order
+                    .iter()
+                    .map(|&o| self.lvq4x8_codes[o].clone())
+                    .collect()
+            },
             ids: permute(&self.ids),
             contents: permute(&self.contents),
             metadata: order.iter().map(|&o| self.metadata[o].clone()).collect(),
@@ -2011,6 +2078,8 @@ impl HNSWIndex {
             rabitq: self.rabitq.clone(),
             turboquant: self.turboquant.clone(),
             turborabit: self.turborabit.clone(),
+            lvq4x8: self.lvq4x8.clone(),
+            lvq4x8_codes: self.lvq4x8_codes.clone(),
             ids: self.ids.clone(),
             contents: self.contents.clone(),
             metadata: self
@@ -2105,6 +2174,8 @@ impl HNSWIndex {
             rabitq: snap.rabitq,
             turboquant: snap.turboquant,
             turborabit: snap.turborabit,
+            lvq4x8: snap.lvq4x8,
+            lvq4x8_codes: snap.lvq4x8_codes,
             ids: snap.ids,
             contents: snap.contents,
             metadata,
@@ -2139,6 +2210,19 @@ impl HNSWIndex {
                  `build_parallel`, which trains internally from the full corpus",
                 self.config.storage
             )));
+        }
+
+        // LVQ4x8 retains no f32, and incremental edge selection (`insert_node`) computes EXACT
+        // f32 distances between the new node and existing ones — which it cannot read. So it is a
+        // bulk-build-only mode: fail clearly here rather than deep in `get_embedding`. Build the
+        // whole corpus at once (`build`/`build_parallel`), which has the f32 vectors in hand.
+        if self.config.storage == Storage::Lvq4x8 {
+            return Err(crate::RagError::InvalidInput(
+                "Storage::Lvq4x8 does not support incremental add() — it retains no f32 for exact \
+                 graph construction. Build the whole corpus at once via HNSWIndex::build / \
+                 build_parallel."
+                    .into(),
+            ));
         }
 
         if document.embedding.iter().any(|v| !v.is_finite()) {
@@ -2209,6 +2293,16 @@ impl HNSWIndex {
                  `build_parallel`, which trains internally from the full corpus",
                 self.config.storage
             )));
+        }
+
+        // Bulk-build-only — see the identical guard in `add()`.
+        if self.config.storage == Storage::Lvq4x8 {
+            return Err(crate::RagError::InvalidInput(
+                "Storage::Lvq4x8 does not support incremental add() — it retains no f32 for exact \
+                 graph construction. Build the whole corpus at once via HNSWIndex::build / \
+                 build_parallel."
+                    .into(),
+            ));
         }
 
         if embedding.iter().any(|v| !v.is_finite()) {
@@ -2371,20 +2465,39 @@ impl HNSWIndex {
             // which dominates the high-recall operating points. Only the head lines are
             // issued; `exact_distance` reads the vector sequentially, so the hardware
             // streamer covers the tail (same rationale as VECTOR_LINES above).
-            const RERANK_PREFETCH_AHEAD: usize = 4;
-            const RERANK_HEAD_LINES: usize = 8; // 512 B of a 3 KB vector at 768-d
-            let dim = self.embedding_dim;
-            for i in 0..found.len() {
-                let ahead = i + RERANK_PREFETCH_AHEAD;
-                if ahead < found.len() {
-                    // SAFETY: prefetch is a hint — `wrapping_add` cannot leave the
-                    // allocation for a valid node id, and a stale line costs nothing.
-                    unsafe {
-                        let p = self.full.as_ptr().wrapping_add(found[ahead].1 * dim) as *const u8;
-                        prefetch_embedding(p, RERANK_HEAD_LINES);
-                    }
+            if self.config.storage == Storage::Lvq4x8 {
+                // LVQ4x8 retains no f32: rescore the pool against the 8-bit residual
+                // reconstruction from the parallel code array (same cosine convention as the
+                // walk). This is what lets the mode drop `full` entirely — the residual IS the
+                // exact-rerank representation, and on hostile data it tracks f32 to ~0.001 recall.
+                let q = self
+                    .lvq4x8
+                    .as_ref()
+                    .expect("Storage::Lvq4x8 rerank requires a fitted codebook");
+                for entry in found.iter_mut() {
+                    let code = &self.lvq4x8_codes[entry.1];
+                    entry.0 = match self.config.metric {
+                        DistanceMetric::L2 => q.rerank_l2_sq(query, code),
+                        DistanceMetric::Cosine => (1.0 - q.rerank_dot(query, code)).clamp(0.0, 2.0),
+                    };
                 }
-                found[i].0 = self.exact_distance(query, found[i].1);
+            } else {
+                const RERANK_PREFETCH_AHEAD: usize = 4;
+                const RERANK_HEAD_LINES: usize = 8; // 512 B of a 3 KB vector at 768-d
+                let dim = self.embedding_dim;
+                for i in 0..found.len() {
+                    let ahead = i + RERANK_PREFETCH_AHEAD;
+                    if ahead < found.len() {
+                        // SAFETY: prefetch is a hint — `wrapping_add` cannot leave the
+                        // allocation for a valid node id, and a stale line costs nothing.
+                        unsafe {
+                            let p =
+                                self.full.as_ptr().wrapping_add(found[ahead].1 * dim) as *const u8;
+                            prefetch_embedding(p, RERANK_HEAD_LINES);
+                        }
+                    }
+                    found[i].0 = self.exact_distance(query, found[i].1);
+                }
             }
             found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
@@ -3104,6 +3217,26 @@ impl HNSWIndex {
             };
         }
 
+        // Under LVQ4x8 the walk ranks on the FULL 12-bit reconstruction (μ + 4-bit + 8-bit
+        // residual), read from the parallel `lvq4x8_codes` array. In this correctness-first
+        // parallel layout the node visit already loads the whole code object, so walking on the
+        // coarse stage-1 code buys nothing — walking on the full reconstruction gives f32-quality
+        // navigation while still retaining no f32. (The 4-bit-only walk, which the module's
+        // `walk_dot` exposes, is the memory/QPS win reserved for the future arena-packed layout,
+        // where stage 1 and stage 2 sit in separate cache lines.) Same cosine convention as
+        // TurboQuant: unit inputs ⇒ `1 − ⟨q, recon⟩` is cosine distance in [0, 2].
+        if self.config.storage == Storage::Lvq4x8 {
+            let q = self
+                .lvq4x8
+                .as_ref()
+                .expect("Storage::Lvq4x8 traversal requires a fitted codebook");
+            let code = &self.lvq4x8_codes[node_id];
+            return match self.config.metric {
+                DistanceMetric::L2 => q.rerank_l2_sq(query, code),
+                DistanceMetric::Cosine => (1.0 - q.rerank_dot(query, code)).clamp(0.0, 2.0),
+            };
+        }
+
         let embedding = self.get_embedding(node_id);
         match self.config.metric {
             DistanceMetric::Cosine => {
@@ -3632,6 +3765,8 @@ impl HNSWIndex {
             rabitq: None,
             turboquant: None,
             turborabit: None,
+            lvq4x8: None,
+            lvq4x8_codes: Vec::new(),
             ids,
             contents: vec![String::new(); n],
             metadata: vec![None; n],
@@ -4352,6 +4487,155 @@ mod tests {
              queries, brute-force ground truth",
             recall * 100.0
         );
+    }
+
+    /// LVQ4x8 is bulk-build-only (no f32 ⇒ no exact incremental edge selection). Build a clustered
+    /// corpus via `build_parallel` and check the full-reconstruction walk + residual rerank
+    /// retrieve correctly with NO retained f32. 12 bits/dim reconstructs clustered data
+    /// near-exactly, so recall is ~100%; assert well below for margin.
+    #[test]
+    fn lvq4x8_build_retrieves_correctly() {
+        let mut rng = StdRng::seed_from_u64(303);
+        let (dim, n_clusters, per_cluster) = (16, 8, 60);
+        let centers: Vec<Vec<f32>> = (0..n_clusters)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 10.0).collect())
+            .collect();
+        let base: Vec<Vec<f32>> = (0..n_clusters * per_cluster)
+            .map(|i| {
+                centers[i % n_clusters]
+                    .iter()
+                    .map(|x| x + rng.random::<f32>() * 0.4)
+                    .collect()
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..40)
+            .map(|i| {
+                centers[i % n_clusters]
+                    .iter()
+                    .map(|x| x + rng.random::<f32>() * 0.4)
+                    .collect()
+            })
+            .collect();
+
+        let index = HNSWIndex::build_parallel(
+            base.clone(),
+            HNSWConfig {
+                metric: DistanceMetric::L2,
+                m: 16,
+                m0: 32,
+                ef_construction: 150,
+                ef_search: 150,
+                storage: Storage::Lvq4x8,
+                rerank_candidates: 50,
+                seed: Some(7),
+                ..Default::default()
+            },
+        );
+        assert!(index.full.is_empty(), "LVQ4x8 must retain no f32");
+
+        let k = 10;
+        let mut total = 0.0f32;
+        for q in &queries {
+            let mut exact: Vec<(f32, usize)> = base
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum(), i))
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: HashSet<usize> = exact.iter().take(k).map(|(_, i)| *i).collect();
+            let got: HashSet<usize> = index
+                .search(q, k)
+                .expect("search")
+                .into_iter()
+                .filter_map(|r| r.id.parse::<usize>().ok())
+                .collect();
+            total += truth.intersection(&got).count() as f32 / k as f32;
+        }
+        let recall = total / queries.len() as f32;
+        assert!(
+            recall > 0.6,
+            "Storage::Lvq4x8 recall@10 = {:.1}%",
+            recall * 100.0
+        );
+    }
+
+    /// LVQ4x8 incremental `add()` must fail *clearly* (bulk-build-only), not panic deep in
+    /// `get_embedding`. An untested public option is a shipped bug.
+    #[test]
+    fn lvq4x8_add_is_rejected_clearly() {
+        let base: Vec<Vec<f32>> = (0..40)
+            .map(|i| vec![i as f32, (i % 7) as f32, (i % 3) as f32])
+            .collect();
+        let mut index = HNSWIndex::build_parallel(
+            base,
+            HNSWConfig {
+                storage: Storage::Lvq4x8,
+                rerank_candidates: 20,
+                seed: Some(1),
+                ..Default::default()
+            },
+        );
+        let err = index
+            .add_embedding("x".into(), vec![1.0, 2.0, 3.0])
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("does not support incremental add"),
+            "expected a clear bulk-build-only error, got: {err}"
+        );
+    }
+
+    /// LVQ4x8 snapshot round-trip: the parallel code array + centroid must survive verbatim and
+    /// reproduce identical search results. Built via `build_parallel` (no incremental add).
+    #[test]
+    fn lvq4x8_snapshot_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rng = StdRng::seed_from_u64(77);
+        let dim = 48;
+        let base: Vec<Vec<f32>> = (0..400)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        let src = HNSWIndex::build_parallel(
+            base,
+            HNSWConfig {
+                metric: DistanceMetric::Cosine,
+                m: 12,
+                m0: 24,
+                ef_construction: 150,
+                ef_search: 80,
+                storage: Storage::Lvq4x8,
+                rerank_candidates: 40,
+                seed: Some(9),
+                ..Default::default()
+            },
+        );
+        let path = dir.path().join("lvq4x8.snap");
+        src.snapshot_to_file(&path).expect("snapshot");
+        let re = HNSWIndex::snapshot_from_file(&path).expect("load");
+
+        assert_eq!(
+            re.lvq4x8_codes, src.lvq4x8_codes,
+            "code array differs after load"
+        );
+        assert_eq!(re.lvq4x8, src.lvq4x8, "centroid differs after load");
+        assert!(re.full.is_empty(), "no f32 should be retained");
+        let queries: Vec<Vec<f32>> = (0..20)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        for q in &queries {
+            let a: Vec<(String, u32)> = src
+                .search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.score.to_bits()))
+                .collect();
+            let b: Vec<(String, u32)> = re
+                .search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.score.to_bits()))
+                .collect();
+            assert_eq!(a, b, "search results differ after load");
+        }
     }
 
     /// `train()` on a non-empty index must refuse — retraining would desynchronize vectors
@@ -5789,6 +6073,8 @@ mod tests {
             ("rabitq", Storage::RaBitQ),
             ("turboquant", Storage::TurboQuant),
             ("turborabit", Storage::TurboRabit),
+            // LVQ4x8 is bulk-build-only (no incremental add), and this test adds a doc — it has
+            // its own round-trip test, `lvq4x8_snapshot_round_trips`, below.
         ] {
             // Every field non-default, so a dropped field cannot hide behind its default.
             let config = HNSWConfig {
@@ -5834,6 +6120,10 @@ mod tests {
             assert_eq!(re.q_min, src.q_min, "{label}: q_min differs");
             assert_eq!(re.q_scale, src.q_scale, "{label}: q_scale differs");
             assert_eq!(re.full, src.full, "{label}: full vectors differ");
+            assert_eq!(
+                re.lvq4x8_codes, src.lvq4x8_codes,
+                "{label}: LVQ4x8 parallel code array differs"
+            );
             assert_eq!(re.ids, src.ids, "{label}: ids differ");
             assert_eq!(re.contents, src.contents, "{label}: contents differ");
             assert_eq!(re.metadata, src.metadata, "{label}: metadata differs");

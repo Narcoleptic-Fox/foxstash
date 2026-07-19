@@ -87,7 +87,9 @@ impl Lvq4x8Quantizer {
     /// `is_trained` before encoding, matching every other [`crate::index::hnsw::Storage`] mode.
     pub fn fit(training: &[Vec<f32>]) -> Self {
         if training.is_empty() {
-            return Self { centroid: Vec::new() };
+            return Self {
+                centroid: Vec::new(),
+            };
         }
         let dim = training[0].len();
         let mut acc = vec![0f64; dim];
@@ -117,7 +119,14 @@ impl Lvq4x8Quantizer {
             .map(|d| r[d] - (min1 + code1[d] as f32 * step1))
             .collect();
         let (min2, step2, code2) = quantize(&e, 256);
-        Lvq4x8Code { min1, step1, min2, step2, code1, code2 }
+        Lvq4x8Code {
+            min1,
+            step1,
+            min2,
+            step2,
+            code1,
+            code2,
+        }
     }
 
     /// `d`-th coordinate of the stage-1 reconstruction `μ + r₁` (the walk representation).
