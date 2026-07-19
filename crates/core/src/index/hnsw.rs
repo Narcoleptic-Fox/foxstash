@@ -698,24 +698,34 @@ impl HNSWConfig {
     /// So the predictor's real job is **"does this corpus need reranking?"**, not "which
     /// quantizer?" — SQ8 navigates both distributions well, and only the rerank decision flips.
     ///
-    /// # Why SQ8 on hostile data, not TurboRabit
+    /// # Why SQ8 on both branches — and why NOT on a QPS ranking
     ///
-    /// This branch used to pick `TurboRabit`. The 2026-07-18 VIBE sweep (coco/nomic-768, m=16)
-    /// contradicted it on every axis:
+    /// **SQ8 is not chosen because it is faster. On QPS it is a coin flip, and we can prove that.**
+    /// Two builds of the *identical* config (coco/nomic-768, m=16/efc=200) rank the two modes in
+    /// opposite orders:
     ///
-    /// | | QPS@≥0.99 | index MB | max recall |
+    /// | build | `SQ8` QPS@≥0.99 | `TurboRabit` QPS@≥0.99 | winner |
     /// |---|---|---|---|
-    /// | `SQ8` | **2,284** | **2,061** | **0.9977** |
-    /// | `TurboRabit` | 1,418 | 2,767 | 0.9948 |
+    /// | 2026-07-18 | 2,284 | 1,418 | SQ8 |
+    /// | 2026-07-19 | 2,331 | **2,411** | TurboRabit |
     ///
-    /// TurboRabit is also the more fragile default: its high-variance *estimator* collapses to
-    /// ~0.76 with reranking off, where SQ8 degrades gracefully to ~0.974.
+    /// Nothing relevant changed between them — `F32`'s recall ceiling moved too (0.9988 → 0.9999),
+    /// and no code on its path was touched. That is the **parallel builder's non-determinism**: it
+    /// is not reproducible even at a fixed seed, and the graph-to-graph spread is *larger than the
+    /// difference between the storage modes*. Any single-build ranking of these two is noise.
+    /// See `docs/lessons/variance-bigger-than-the-effect` in the KB.
     ///
-    /// ⚠️ The old TurboRabit choice came from an `m=32` arm no longer in the sweep grid, and this
-    /// re-derivation rests on `m=16` data only — a full-grid (`m ∈ {16, 32}`) coco re-run is the
-    /// check. `TurboRabit` stays available explicitly and still wins *narrowly* on friendly data
-    /// (gooaq 1,950 vs 1,834 QPS@≥0.99); it is simply not the robust blind default, losing ~38%
-    /// on hostile.
+    /// So the choice rests on **reproducible mechanism** instead:
+    ///
+    /// - SQ8 is a *reconstruction* — it degrades **gracefully** without reranking (0.974 hostile,
+    ///   0.9964 friendly). TurboRabit is an unbiased *estimator with variance* — it **collapses**
+    ///   to ~0.76 without reranking. Measured repeatedly, not once.
+    /// - Therefore SQ8 is the only mode that can serve **both** branches. The friendly branch turns
+    ///   reranking *off*; TurboRabit cannot be used there at all.
+    ///
+    /// One storage across both branches means this predictor changes exactly one thing — reranking
+    /// — which is the decision it can actually justify. `TurboRabit` remains available explicitly
+    /// and may well be faster on your data; pick it deliberately, with your own measurement.
     ///
     /// The 0.3 threshold is calibrated on two embedders (distilroberta ≈0.07, nomic ≈1.9), so the
     /// middle band is interpolated — treat it as provisional. `rerank_candidates` is only forced
@@ -5914,13 +5924,15 @@ mod tests {
             ..Default::default()
         }
         .with_auto_storage(&cone);
-        // SQ8 both sides: the predictor gates RERANK, not the quantizer. On hostile data SQ8 beat
-        // TurboRabit on QPS, memory and recall ceiling in the 2026-07-18 sweep — see
+        // SQ8 both sides: the predictor gates RERANK, not the quantizer. NOT because SQ8 is faster
+        // — on QPS the two are inside the parallel builder's graph-to-graph noise, which two builds
+        // of the identical config showed inverting the ranking. SQ8 because it is the only mode
+        // that degrades gracefully with reranking OFF, so it can serve both branches. See
         // `with_auto_storage`.
         assert_eq!(
             auto.storage,
             Storage::SQ8,
-            "hostile corpus should pick SQ8 (beats TurboRabit on QPS, MB and ceiling)"
+            "hostile corpus should pick SQ8 (the only mode viable with rerank on AND off)"
         );
         assert!(
             auto.rerank_candidates > 0,
