@@ -28,6 +28,37 @@ fn parse_metric(s: &str) -> PyResult<DistanceMetric> {
     }
 }
 
+/// Hand freed-but-unreturned heap back to the kernel after a bulk build.
+///
+/// [`Foxstash::fit`] marshals `X` into a `Vec<Vec<f32>>` — one `dim * 4` byte allocation per row,
+/// which at realistic dims (768 → 3 KB) sits *below* glibc's 128 KB `MMAP_THRESHOLD`. Those rows
+/// therefore come from the heap arena, so dropping them returns them to glibc's free lists and
+/// **not** to the kernel. VIBE measures index size as the USS delta across `fit()`, which counts
+/// that dead-but-retained memory as index footprint: measured at 100k × 768 in the benchmark
+/// image, **615 MiB of a 951 MiB "index" was free-list residue (65%)**. hnswlib never pays this —
+/// it indexes straight out of the contiguous numpy buffer, which is `mmap`'d and returned on free,
+/// so the comparison was silently biased against us.
+///
+/// This releases only memory the allocator already considers free; it cannot affect live data. The
+/// deeper fix is to stop making two copies of the corpus (this marshalling plus `build_parallel`'s
+/// clone into `points`) — that would cut peak build memory for real users too, not just the
+/// reported figure.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_freed_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: `malloc_trim` only walks glibc's own free lists and unmaps pages it already owns as
+    // free. It takes no pointers from us and cannot invalidate a live allocation.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+/// No-op off glibc — other allocators have their own return-to-OS policy.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn release_freed_heap() {}
+
 /// Parse a storage string into `(mode, bits)`. `bits` is meaningful only for the multi-bit
 /// modes: `"turboquant"` defaults to 2 total bits, `"turboquant3"` requests 3; `"turborabit"`
 /// defaults to 3 total bits, `"turborabit4"` requests 4. Encoding the bit budget in the string
@@ -57,9 +88,13 @@ fn parse_storage(s: &str) -> PyResult<(Storage, usize)> {
             }
             Ok((Storage::TurboRabit, bits))
         }
+        // Two-level locally-adaptive quantization: 4-bit walk code + 8-bit residual rerank code,
+        // and — unlike every other quantized mode — NO retained f32. Bulk-build only, so `add()`
+        // is rejected; `fit()` uses `build_parallel`, which is compatible.
+        "lvq4x8" => Ok((Storage::Lvq4x8, 0)),
         other => Err(PyValueError::new_err(format!(
             "foxstash: unsupported storage {other:?}. Expected \"f32\", \"sq8\", \"rabitq\", \
-             \"turboquant[N]\", or \"turborabit[N]\"."
+             \"turboquant[N]\", \"turborabit[N]\", or \"lvq4x8\"."
         ))),
     }
 }
@@ -205,6 +240,8 @@ impl Foxstash {
         // attach/detach of this thread from the interpreter.
         let index = py.detach(move || HNSWIndex::build_parallel(embeddings, config));
         self.index = Some(index);
+        // The marshalled rows are dead by now but still held by glibc — see `release_freed_heap`.
+        release_freed_heap();
         Ok(())
     }
 
@@ -275,6 +312,9 @@ impl Foxstash {
                 .map_err(|e| PyValueError::new_err(format!("foxstash: requantize failed: {e}")))?
         };
         self.index = Some(index);
+        // Same rationale as `fit`: the marshalled rows (and the requantize source) are dead but
+        // still held by glibc — see `release_freed_heap`.
+        release_freed_heap();
         Ok(())
     }
 
