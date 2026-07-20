@@ -1718,6 +1718,16 @@ impl HNSWIndex {
 
     /// Get layer 0 neighbours. Same cache lines as the node's vector.
     #[inline(always)]
+    /// Number of layer-0 out-edges actually stored for `node_id`.
+    ///
+    /// The arena block reserves `m0` slots whether or not they are used, so degree *utilisation*
+    /// is a real performance quantity: a fuller adjacency amortises more distance computations
+    /// over the same node-block fetch. Two graphs with identical `dist/query` can differ in
+    /// ns/dist purely through this.
+    pub fn degree_l0(&self, node_id: usize) -> usize {
+        self.get_neighbors_l0(node_id).len()
+    }
+
     fn get_neighbors_l0(&self, node_id: usize) -> &[u32] {
         let base = node_id * self.stride;
         let count = self.nodes[base] as usize;

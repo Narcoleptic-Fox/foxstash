@@ -84,6 +84,19 @@ fn main() {
 
     let builder = env("BUILDER", "hnsw");
     let alpha: f32 = env("ALPHA", "1.2").parse().unwrap();
+    // ML=0 collapses HNSW to a SINGLE layer (random_level -> 0 for every node, and
+    // build_parallel's layer sizing folds to one batch). That is the control that separates
+    // "Vamana's pruning is better" from "having no upper-layer `connections` to pointer-chase
+    // is better" — the two explanations for the ns/dist improvement.
+    let ml: f32 = env("ML", "0")
+        .parse()
+        .map(|v: f32| if v > 0.0 { v } else { 1.0 / (mm as f32).ln() })
+        .unwrap();
+    let ml: f32 = if std::env::var("ML").as_deref() == Ok("0") {
+        0.0
+    } else {
+        ml
+    };
     let t0 = Instant::now();
     let cfg = HNSWConfig {
         metric: DistanceMetric::Cosine,
@@ -94,6 +107,7 @@ fn main() {
         rabit_bits: bits,
         rerank_candidates: rerank,
         vamana_alpha: alpha,
+        ml,
         seed: Some(7),
         ..Default::default()
     };
@@ -103,10 +117,26 @@ fn main() {
         _ => HNSWIndex::build_parallel(train, cfg),
     };
     println!(
-        "{n_all} x {dim}, {nq} q, k={k} | builder={builder} alpha={alpha} {storage_s} M={mm} m0={} efc={efc} rerank={rerank} | build {:.0}s",
+        "{n_all} x {dim}, {nq} q, k={k} | builder={builder} alpha={alpha} ml={ml:.3} {storage_s} M={mm} m0={} efc={efc} rerank={rerank} | build {:.0}s",
         mm * 2,
         t0.elapsed().as_secs_f64()
     );
+    // Degree utilisation: the arena block reserves m0 slots regardless, so a FULLER adjacency
+    // means more distance computations amortised over the same node-block fetch. That is a
+    // candidate explanation for an ns/dist difference that graph topology alone would not give.
+    {
+        let degs: Vec<usize> = (0..index.len()).map(|i| index.degree_l0(i)).collect();
+        let sum: usize = degs.iter().sum();
+        let full = degs.iter().filter(|&&d| d >= mm * 2).count();
+        println!(
+            "degree_l0: mean {:.1} / m0={}  ({:.0}% saturated, min {}, max {})",
+            sum as f64 / degs.len() as f64,
+            mm * 2,
+            100.0 * full as f64 / degs.len() as f64,
+            degs.iter().min().unwrap(),
+            degs.iter().max().unwrap()
+        );
+    }
     println!("\nAt MATCHED RECALL, compare dist/query (graph) and ns/dist (inner loop).\n");
     println!(
         "{:>6}{:>12}{:>13}{:>11}{:>10}",
