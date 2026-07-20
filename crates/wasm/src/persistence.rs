@@ -106,6 +106,8 @@ pub struct SerializedHNSWConfig {
     pub rabit_bits: usize,
     #[serde(default = "default_reorder_for_locality")]
     pub reorder_for_locality: bool,
+    #[serde(default = "default_vamana_alpha")]
+    pub vamana_alpha: f32,
 }
 
 fn default_turbo_bits() -> usize {
@@ -118,6 +120,10 @@ fn default_rabit_bits() -> usize {
 
 fn default_reorder_for_locality() -> bool {
     foxstash_core::index::HNSWConfig::default().reorder_for_locality
+}
+
+fn default_vamana_alpha() -> f32 {
+    foxstash_core::index::HNSWConfig::default().vamana_alpha
 }
 
 fn default_use_heuristic() -> bool {
@@ -630,6 +636,7 @@ pub fn serialize_hnsw_index(
             turbo_bits: config.turbo_bits,
             rabit_bits: config.rabit_bits,
             reorder_for_locality: config.reorder_for_locality,
+            vamana_alpha: config.vamana_alpha,
         },
         nodes,
         entry_point: index.entry_point(),
@@ -694,6 +701,7 @@ pub fn deserialize_hnsw_index(
     config.turbo_bits = data.config.turbo_bits;
     config.rabit_bits = data.config.rabit_bits;
     config.reorder_for_locality = data.config.reorder_for_locality;
+    config.vamana_alpha = data.config.vamana_alpha;
 
     let mut index = foxstash_core::index::HNSWIndex::new(data.embedding_dim, config);
 
@@ -776,6 +784,7 @@ mod tests {
             turbo_bits: 4,               // default is 2
             rabit_bits: 5,               // default is 3
             reorder_for_locality: false, // default is true
+            vamana_alpha: 1.35,          // default is 1.2
         };
 
         let base: Vec<Vec<f32>> = (0..60)
@@ -821,6 +830,10 @@ mod tests {
         assert_eq!(
             got.reorder_for_locality, config.reorder_for_locality,
             "reorder_for_locality was lost"
+        );
+        assert_eq!(
+            got.vamana_alpha, config.vamana_alpha,
+            "vamana_alpha was lost"
         );
     }
 
@@ -895,6 +908,7 @@ mod tests {
                 turbo_bits: 2,
                 rabit_bits: 3,
                 reorder_for_locality: true,
+                vamana_alpha: 1.2,
                 seed: None,
             },
             nodes: vec![],
@@ -927,6 +941,7 @@ mod tests {
                 turbo_bits: 2,
                 rabit_bits: 3,
                 reorder_for_locality: true,
+                vamana_alpha: 1.2,
                 seed: None,
             },
             nodes: vec![SerializedHNSWNode {

@@ -142,6 +142,8 @@ impl Foxstash {
             extend_candidates: false,
             keep_pruned_connections: true,
             build_strategy: BuildStrategy::Parallel,
+            // Only read by `build_vamana`, which this binding does not call.
+            vamana_alpha: HNSWConfig::default().vamana_alpha,
             seed: None,
             storage: self.storage,
             rerank_candidates: self.rerank_candidates,

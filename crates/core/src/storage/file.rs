@@ -1060,6 +1060,7 @@ impl From<HNSWConfigWrapper> for crate::index::HNSWConfig {
             // Inert on this path regardless: `to_index` rebuilds via `add()`, which does not
             // reorder. Defaulted so the config is valid.
             reorder_for_locality: crate::index::HNSWConfig::default().reorder_for_locality,
+            vamana_alpha: crate::index::HNSWConfig::default().vamana_alpha,
             seed: wrapper.seed,
             // NOT persisted, and that is deliberate rather than an oversight: `to_index`
             // rebuilds the graph by looping `add()`, which never consults `build_strategy`.

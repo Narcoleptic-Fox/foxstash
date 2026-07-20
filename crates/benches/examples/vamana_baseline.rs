@@ -82,27 +82,32 @@ fn main() {
         .collect();
     assert_eq!(train.len(), n_all);
 
+    let builder = env("BUILDER", "hnsw");
+    let alpha: f32 = env("ALPHA", "1.2").parse().unwrap();
     let t0 = Instant::now();
-    let mut index = HNSWIndex::build_parallel(
-        train,
-        HNSWConfig {
-            metric: DistanceMetric::Cosine,
-            m: mm,
-            m0: mm * 2,
-            ef_construction: efc,
-            storage,
-            rabit_bits: bits,
-            rerank_candidates: rerank,
-            seed: Some(7),
-            ..Default::default()
-        },
-    );
+    let cfg = HNSWConfig {
+        metric: DistanceMetric::Cosine,
+        m: mm,
+        m0: mm * 2,
+        ef_construction: efc,
+        storage,
+        rabit_bits: bits,
+        rerank_candidates: rerank,
+        vamana_alpha: alpha,
+        seed: Some(7),
+        ..Default::default()
+    };
+    // Same data, same metric, same storage, same degree budget — only the GRAPH differs.
+    let mut index = match builder.as_str() {
+        "vamana" => HNSWIndex::build_vamana(train, cfg),
+        _ => HNSWIndex::build_parallel(train, cfg),
+    };
     println!(
-        "{n_all} x {dim}, {nq} q, k={k} | {storage_s} M={mm} m0={} efc={efc} rerank={rerank} | build {:.0}s",
+        "{n_all} x {dim}, {nq} q, k={k} | builder={builder} alpha={alpha} {storage_s} M={mm} m0={} efc={efc} rerank={rerank} | build {:.0}s",
         mm * 2,
         t0.elapsed().as_secs_f64()
     );
-    println!("\nBASELINE for Vamana. At MATCHED RECALL, Vamana must cut dist/query.\n");
+    println!("\nAt MATCHED RECALL, compare dist/query (graph) and ns/dist (inner loop).\n");
     println!(
         "{:>6}{:>12}{:>13}{:>11}{:>10}",
         "ef", "recall@100", "dist/query", "ns/dist", "QPS"

@@ -417,6 +417,15 @@ pub struct HNSWConfig {
     /// ~2× the index size for the duration. Set `false` if your build is memory-constrained or
     /// you rebuild far more often than you query.
     pub reorder_for_locality: bool,
+
+    /// Vamana's pruning slack `α`, used only by [`HNSWIndex::build_vamana`].
+    ///
+    /// `robust_prune` keeps a candidate `v` while `α · d(p*, v) > d(p, v)`. At `α = 1` that is the
+    /// plain relative-neighbourhood rule; **raising it makes the coverage test stricter, so fewer
+    /// candidates are dropped and longer edges survive** — diameter traded for local redundancy.
+    /// DiskANN reports 1.2 as a good default and the useful range as roughly 1.0–1.4. Ignored by
+    /// every other builder.
+    pub vamana_alpha: f32,
 }
 
 /// Distance metric for [`HNSWIndex`]. **Every** storage mode honours it.
@@ -635,6 +644,8 @@ impl Default for HNSWConfig {
             turbo_bits: 2,
             rabit_bits: 3,
             reorder_for_locality: true,
+            // DiskANN's reported default; only read by `build_vamana`.
+            vamana_alpha: 1.2,
         }
     }
 }
@@ -3928,6 +3939,131 @@ impl HNSWIndex {
         index
     }
 
+    /// Build a **Vamana** graph (DiskANN, Subramanya et al. 2019) instead of HNSW's hierarchy.
+    ///
+    /// # Why this needs almost no new machinery
+    ///
+    /// foxstash's node arena *already is* the Vamana data structure: layer 0 lives in the arena
+    /// (`[degree][‖v‖][m0 neighbour ids][vector]`) and only layers ≥1 use `connections`. So a
+    /// Vamana index is an `HNSWIndex` with `max_layer = 0` and `entry_point = medoid` — the
+    /// upper-layer descent loop becomes a no-op, `search_layer` reads the arena exactly as before,
+    /// and every `Storage` mode, the distance dispatch, `reorder_for_locality` and the snapshot
+    /// format all work unchanged. **Only the builder is new.**
+    ///
+    /// # What is actually different
+    ///
+    /// HNSW selects edges with a diversity heuristic over the *search beam*. Vamana runs
+    /// [`robust_prune`] over **every node the search visited**, with a slack factor `α > 1` that
+    /// deliberately keeps some longer edges:
+    ///
+    /// > keep `v` only while `α · d(p*, v) > d(p, v)`
+    ///
+    /// At `α = 1` that is the plain relative-neighbourhood rule (drop `v` if some already-chosen
+    /// `p*` is closer to it than `p` is). Raising `α` retains edges that rule would cut, trading
+    /// local redundancy for graph diameter — the mechanism behind "fewer hops at equal recall".
+    /// Two passes, `α = 1` then `α = config.vamana_alpha`: the first establishes local structure so
+    /// the second's long-range choices are made against a sane graph.
+    ///
+    /// # Cost
+    ///
+    /// Construction is **sequential** — each insert searches the graph built so far, which is the
+    /// algorithm, not an implementation shortcut. `build_parallel`'s layer-batched schedule does not
+    /// transfer. Expect build times in HNSW-`Sequential` territory; this is a correctness-first
+    /// prototype for measuring `dist/query` at matched recall, not a production builder.
+    pub fn build_vamana(embeddings: Vec<Vec<f32>>, config: HNSWConfig) -> Self {
+        assert!(!embeddings.is_empty(), "Cannot build from empty embeddings");
+        let n = embeddings.len();
+        let dim = embeddings[0].len();
+        if n == 1 {
+            return Self::build_single(embeddings, config);
+        }
+        let r = config.m0.min(M0_MAX);
+        let beam = config.ef_construction.max(r);
+        let metric = config.metric;
+        let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or_else(rand::random));
+
+        // Medoid = the point nearest the centroid. The true medoid is O(n²); this approximation is
+        // what DiskANN's reference implementation uses and costs one pass.
+        let medoid = {
+            let mut c = vec![0f64; dim];
+            for v in &embeddings {
+                for (a, &x) in c.iter_mut().zip(v) {
+                    *a += x as f64;
+                }
+            }
+            let c: Vec<f32> = c.iter().map(|s| (s / n as f64) as f32).collect();
+            (0..n)
+                .min_by(|&a, &b| {
+                    Self::metric_distance(metric, &embeddings[a], &c)
+                        .total_cmp(&Self::metric_distance(metric, &embeddings[b], &c))
+                })
+                .unwrap()
+        };
+
+        // Seed with a random R-regular graph so the very first searches are not stranded.
+        let mut adj: Vec<Vec<u32>> = (0..n)
+            .map(|i| {
+                let mut nb: Vec<u32> = Vec::with_capacity(r);
+                while nb.len() < r.min(n - 1) {
+                    let c = rng.random_range(0..n) as u32;
+                    if c as usize != i && !nb.contains(&c) {
+                        nb.push(c);
+                    }
+                }
+                nb
+            })
+            .collect();
+
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            order.swap(i, rng.random_range(0..=i));
+        }
+
+        let mut scratch = VamanaScratch::default();
+        for &alpha in &[1.0f32, config.vamana_alpha.max(1.0)] {
+            for &p in &order {
+                let visited =
+                    greedy_visited(&embeddings, &adj, medoid, p, beam, metric, &mut scratch);
+                let pruned = robust_prune(&embeddings, p, visited, alpha, r, metric);
+                // Back-edges: Vamana is a directed graph, and the reverse edge is what makes the
+                // node reachable. Re-prune the neighbour only when it overflows.
+                for &j in &pruned {
+                    let j = j as usize;
+                    if !adj[j].contains(&(p as u32)) {
+                        adj[j].push(p as u32);
+                        if adj[j].len() > r {
+                            let cand = std::mem::take(&mut adj[j]);
+                            adj[j] = robust_prune(&embeddings, j, cand, alpha, r, metric);
+                        }
+                    }
+                }
+                adj[p] = pruned;
+            }
+        }
+
+        // Materialise: encode storage per node, then hand the adjacency to the arena.
+        let mut index = Self::new(dim, config);
+        index.fit_codebook(&embeddings);
+        index.nodes.reserve(n * index.stride);
+        if index.config.storage != Storage::F32 && index.config.rerank_candidates > 0 {
+            index.full.reserve(n * dim);
+        }
+        for e in &embeddings {
+            index.push_node(e);
+        }
+        for (i, nb) in adj.iter().enumerate() {
+            index.l0_replace(i, nb);
+        }
+        index.connections = vec![vec![Vec::new()]; n];
+        index.ids = (0..n).map(|i| i.to_string()).collect();
+        index.contents = vec![String::new(); n];
+        index.metadata = vec![None; n];
+        index.entry_point = Some(medoid);
+        index.max_layer = 0; // the whole point: no hierarchy, so the descent loop is a no-op
+        index.shrink_to_fit();
+        index.finalize_reorder()
+    }
+
     /// Build single-node index (trivial case)
     fn build_single(embeddings: Vec<Vec<f32>>, config: HNSWConfig) -> Self {
         let embedding_dim = embeddings[0].len();
@@ -3987,6 +4123,107 @@ impl crate::index::VectorIndexSnapshot for HNSWIndex {
 // ============================================================================
 
 /// Maximum connections per node in layer 0 (M * 2)
+/// Greedy beam search over a partially-built Vamana graph, returning **every node visited** —
+/// not the beam.
+///
+/// That distinction is the algorithm. HNSW prunes against the final beam (the `ef` best); Vamana
+/// prunes against the whole visited set, which is a far richer candidate pool and is what lets
+/// `robust_prune` make meaningful long-edge choices. Runs on exact f32 distances over `pts`,
+/// independent of the index's `Storage` — the graph is storage-agnostic by construction.
+fn greedy_visited(
+    pts: &[Vec<f32>],
+    adj: &[Vec<u32>],
+    start: usize,
+    target: usize,
+    beam: usize,
+    metric: DistanceMetric,
+    scratch: &mut VamanaScratch,
+) -> Vec<u32> {
+    let q = &pts[target];
+    let d = |i: usize| HNSWIndex::metric_distance(metric, q, &pts[i]);
+
+    // O(1) reset: bump the generation instead of clearing an n-sized array. Allocating a
+    // `vec![false; n]` per insert would be ~160 GB of allocation traffic over a 282k build.
+    scratch.generation = scratch.generation.wrapping_add(1);
+    let gen = scratch.generation;
+    if scratch.seen.len() != pts.len() {
+        scratch.seen = vec![0; pts.len()];
+    }
+    let mut visited: Vec<u32> = Vec::new();
+    // Working set: (distance, id, expanded). The expanded flag lives HERE, not in an n-sized
+    // array — only beam-many nodes can ever be in play, so scanning it is ~200 elements.
+    let work = &mut scratch.work;
+    work.clear();
+    work.push((d(start), start as u32, false));
+    scratch.seen[start] = gen;
+
+    loop {
+        let Some(i) = work.iter().position(|&(_, _, e)| !e) else {
+            break;
+        };
+        work[i].2 = true;
+        let p = work[i].1;
+        visited.push(p);
+        for &nb in &adj[p as usize] {
+            if scratch.seen[nb as usize] != gen {
+                scratch.seen[nb as usize] = gen;
+                work.push((d(nb as usize), nb, false));
+            }
+        }
+        work.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        work.truncate(beam);
+    }
+    visited
+}
+
+/// Reusable per-build scratch for [`greedy_visited`] — see the allocation note there.
+#[derive(Default)]
+struct VamanaScratch {
+    seen: Vec<u32>,
+    generation: u32,
+    work: Vec<(f32, u32, bool)>,
+}
+
+/// Vamana's `RobustPrune`: choose ≤ `r` out-neighbours for `p` from `cand`.
+///
+/// Repeatedly take the closest remaining candidate `p*`, then drop every `v` that `p*` already
+/// "covers" — `α · d(p*, v) ≤ d(p, v)`. At `α = 1` this is the relative-neighbourhood rule; `α > 1`
+/// makes the coverage test stricter, so **fewer** candidates get dropped and some longer edges
+/// survive. Those long edges are the diameter reduction Vamana trades local redundancy for.
+fn robust_prune(
+    pts: &[Vec<f32>],
+    p: usize,
+    cand: Vec<u32>,
+    alpha: f32,
+    r: usize,
+    metric: DistanceMetric,
+) -> Vec<u32> {
+    let mut scored: Vec<(f32, u32)> = Vec::with_capacity(cand.len());
+    let mut seen = std::collections::HashSet::with_capacity(cand.len());
+    for c in cand {
+        if c as usize != p && seen.insert(c) {
+            scored.push((
+                HNSWIndex::metric_distance(metric, &pts[p], &pts[c as usize]),
+                c,
+            ));
+        }
+    }
+    scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out: Vec<u32> = Vec::with_capacity(r);
+    while let Some(&(_, pstar)) = scored.first() {
+        out.push(pstar);
+        if out.len() >= r {
+            break;
+        }
+        let pv = &pts[pstar as usize];
+        scored.retain(|&(d_pv, v)| {
+            v != pstar && alpha * HNSWIndex::metric_distance(metric, pv, &pts[v as usize]) > d_pv
+        });
+    }
+    out
+}
+
 const M0_MAX: usize = 64;
 /// Maximum connections per node in upper layers (M)
 const M_MAX: usize = 32;
@@ -4725,6 +4962,82 @@ mod tests {
             format!("{err}").contains("does not support incremental add"),
             "expected a clear bulk-build-only error, got: {err}"
         );
+    }
+
+    /// The Vamana builder must produce a *working single-layer index* that the ORDINARY search path
+    /// traverses — no hierarchy, entry at the medoid, degree bounded by `m0`.
+    ///
+    /// The structural asserts matter as much as recall: `max_layer == 0` is what makes the
+    /// upper-layer descent a no-op, and if it were non-zero the search would try to descend through
+    /// `connections` that Vamana never fills, quietly degrading to "start wherever layer 0 begins".
+    #[test]
+    fn vamana_builds_a_working_single_layer_graph() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let (dim, clusters, per) = (24, 6, 60);
+        let centers: Vec<Vec<f32>> = (0..clusters)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 6.0).collect())
+            .collect();
+        let base: Vec<Vec<f32>> = (0..clusters * per)
+            .map(|i| {
+                centers[i % clusters]
+                    .iter()
+                    .map(|x| x + rng.random::<f32>() * 0.35)
+                    .collect()
+            })
+            .collect();
+
+        let cfg = HNSWConfig {
+            metric: DistanceMetric::L2,
+            m: 12,
+            m0: 24,
+            ef_construction: 64,
+            ef_search: 64,
+            vamana_alpha: 1.2,
+            seed: Some(5),
+            ..Default::default()
+        };
+        let index = HNSWIndex::build_vamana(base.clone(), cfg);
+
+        assert_eq!(index.len(), base.len(), "every point must be indexed");
+        assert_eq!(index.max_layer, 0, "Vamana is single-layer by construction");
+        assert!(
+            index.entry_point.is_some(),
+            "must have a medoid entry point"
+        );
+        for i in 0..index.len() {
+            let deg = index.get_neighbors_l0(i).len();
+            assert!(deg <= 24, "node {i} degree {deg} exceeds m0");
+            assert!(deg > 0, "node {i} is isolated — the graph is not connected");
+        }
+
+        // Recall through the normal search path. Clustered data with a bounded-degree graph should
+        // be easy; assert well below the measured value for margin.
+        let k = 10;
+        let mut total = 0.0f32;
+        for (qi, q) in base.iter().enumerate().take(60) {
+            let mut exact: Vec<(f32, usize)> = base
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        v.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(),
+                        i,
+                    )
+                })
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: HashSet<usize> = exact.iter().take(k).map(|(_, i)| *i).collect();
+            let got: HashSet<usize> = index
+                .search(q, k)
+                .expect("search")
+                .into_iter()
+                .filter_map(|r| r.id.parse::<usize>().ok())
+                .collect();
+            assert!(got.contains(&qi), "query {qi} must retrieve itself");
+            total += truth.intersection(&got).count() as f32 / k as f32;
+        }
+        let recall = total / 60.0;
+        assert!(recall > 0.8, "Vamana recall@10 = {:.3}", recall);
     }
 
     /// LVQ4x8 reranks off its 8-bit residual, not retained f32 — so the query-time rerank knob must
