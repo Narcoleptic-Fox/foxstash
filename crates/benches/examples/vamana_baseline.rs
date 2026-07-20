@@ -56,6 +56,7 @@ fn main() {
         "f32" => (Storage::F32, 0),
         "sq8" => (Storage::SQ8, 0),
         "lvq4x8" => (Storage::Lvq4x8, 0),
+        "warren" => (Storage::Warren, 4),
         s if s.starts_with("turborabit") => (
             Storage::TurboRabit,
             s["turborabit".len()..].parse().unwrap_or(4),

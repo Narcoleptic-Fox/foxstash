@@ -602,6 +602,26 @@ pub enum Storage {
     /// arena, and the walk/rerank call the module's scalar distances directly. Arena packing +
     /// a fused SIMD kernel are the QPS follow-up, exactly as TurboQuant/TurboRabit began.
     Lvq4x8,
+    /// **Warren** — TurboRabit's 4-bit walk + an 8-bit residual rerank, and **no retained f32**.
+    ///
+    /// The combination the profile asked for. `dist/query` is dominated by the *walk* (~2,400
+    /// visits/query against ~200 rerank candidates, roughly 6:1 in bytes), so the hot path must be
+    /// the cheapest code we have — TurboRabit's 384 B at 768-d. `Lvq4x8` got this backwards: it
+    /// walked on a 1,552 B full reconstruction to make the rerank free, i.e. it made the hot path
+    /// 4x more expensive to save the cold one.
+    ///
+    /// Warren keeps TurboRabit's arena block **byte-identical**, so the walk is literally the same
+    /// code, and replaces the retained f32 with an 8-bit residual taken against TurboRabit's own
+    /// reconstruction. Measured on coco/nomic-768 against an f32 ceiling of 0.9930: residual rerank
+    /// reaches **0.9905** at a third of TurboRabit's vector memory (1,152 B vs 3,456 B).
+    ///
+    /// Rerank stays in **rotated space** — `⟨q,x⟩ = ⟨q,c⟩ + ⟨R·q, r⟩` — because the inverse
+    /// rotation is `O(dim²)` and unaffordable per candidate. `R·q` is `prepare_query`'s `rq` plus
+    /// the constant `R·c`.
+    ///
+    /// Bulk-build only, for the same reason as [`Storage::Lvq4x8`]: incremental `add()` selects
+    /// edges with exact f32 distances that this mode does not retain.
+    Warren,
 }
 
 impl Storage {
@@ -620,7 +640,7 @@ impl Storage {
     /// the whole arm on its first query group in the 2026-07-19 sweep.
     #[inline]
     fn rerank_needs_full(self) -> bool {
-        !matches!(self, Storage::F32 | Storage::Lvq4x8)
+        !matches!(self, Storage::F32 | Storage::Lvq4x8 | Storage::Warren)
     }
 }
 
@@ -897,6 +917,9 @@ const fn vec_words(storage: Storage, dim: usize, quant_bits: usize) -> usize {
         // coordinate replaces the earlier B bit-plane passes. `quant_bits` no longer
         // affects the block size, only the values inside the slots.
         Storage::TurboRabit => 2 + nibble_words(dim),
+        // Byte-identical to TurboRabit: Warren's walk IS TurboRabit's walk. Its extra 8-bit
+        // residual lives in a cold side array, not the hot block.
+        Storage::Warren => 2 + nibble_words(dim),
         // Codes live in the parallel `lvq4x8_codes` array, not the arena — the node block is
         // header-only (adjacency + norm). Arena packing is the QPS follow-up.
         Storage::Lvq4x8 => 0,
@@ -997,6 +1020,13 @@ pub struct HNSWIndex {
     /// both the arena vector block and the retained `full` f32 for this mode.
     lvq4x8_codes: Vec<u8>,
 
+    // === Warren storage (empty unless Storage::Warren) ===
+    /// Per-node 8-bit residual against TurboRabit's reconstruction, in ROTATED space, flat-packed
+    /// as `[min f32][step f32][dim bytes]`. Cold — read only during rerank, never in the walk.
+    warren_res: Vec<u8>,
+    /// `R·c`, precomputed once: rerank needs `R·q = rq + R·c` and `rq` is per-query.
+    warren_rc: Vec<f32>,
+
     // === GRAPH STRUCTURE (layers >= 1 only) ===
     /// Connections above layer 0: `connections[node_id][layer]` → neighbours.
     ///
@@ -1065,6 +1095,8 @@ struct HNSWSnapshot {
     turborabit: Option<crate::vector::turborabit::TurboRabitQuantizer>,
     lvq4x8: Option<crate::vector::lvq4x8::Lvq4x8Quantizer>,
     lvq4x8_codes: Vec<u8>,
+    warren_res: Vec<u8>,
+    warren_rc: Vec<f32>,
     ids: Vec<String>,
     contents: Vec<String>,
     /// `serde_json::Value` cannot ride bincode (its `Deserialize` is self-describing —
@@ -1187,6 +1219,8 @@ impl HNSWIndex {
             turborabit: None,
             lvq4x8: None,
             lvq4x8_codes: Vec::new(),
+            warren_res: Vec::new(),
+            warren_rc: Vec::new(),
             ids: Vec::new(),
             contents: Vec::new(),
             metadata: Vec::new(),
@@ -1302,6 +1336,31 @@ impl HNSWIndex {
             Storage::Lvq4x8 => {
                 self.lvq4x8 = Some(crate::vector::lvq4x8::Lvq4x8Quantizer::fit(embeddings));
             }
+            // Same fit as TurboRabit (the walk is TurboRabit's), plus the constant `R·c` the
+            // rotated-space rerank needs.
+            Storage::Warren => {
+                assert!(
+                    (1..=4).contains(&self.config.rabit_bits),
+                    "rabit_bits must be in 1..=4, got {}",
+                    self.config.rabit_bits
+                );
+                let bits = self.config.rabit_bits;
+                let q = if self.config.metric == DistanceMetric::Cosine {
+                    let normalized: Vec<Vec<f32>> = embeddings
+                        .iter()
+                        .map(|v| {
+                            let mut n = v.clone();
+                            crate::vector::ops::normalize(&mut n);
+                            n
+                        })
+                        .collect();
+                    crate::vector::turborabit::TurboRabitQuantizer::fit(&normalized, bits)
+                } else {
+                    crate::vector::turborabit::TurboRabitQuantizer::fit(embeddings, bits)
+                };
+                self.warren_rc = q.rotate(q.centroid());
+                self.turborabit = Some(q);
+            }
         }
     }
 
@@ -1345,6 +1404,7 @@ impl HNSWIndex {
             Storage::TurboQuant => self.turboquant.is_some(),
             Storage::TurboRabit => self.turborabit.is_some(),
             Storage::Lvq4x8 => self.lvq4x8.is_some(),
+            Storage::Warren => self.turborabit.is_some(),
         }
     }
 
@@ -1681,6 +1741,9 @@ impl HNSWIndex {
             // LVQ4x8 keeps no f32 and returns early in the walk/rerank, so this is off its path.
             // `get_all_documents`/`requantize` would reach it — reconstruct via the codebook there
             // rather than paying to retain f32. Experimental mode, not yet exposed to bindings.
+            Storage::Warren => panic!(
+                "Storage::Warren retains no exact f32 vectors; rerank uses the residual code"
+            ),
             Storage::Lvq4x8 => panic!(
                 "Storage::Lvq4x8 retains no exact f32 vectors; reconstruct via the lvq4x8 codebook"
             ),
@@ -1760,6 +1823,26 @@ impl HNSWIndex {
         let count = neighbors.len().min(self.config.m0);
         self.nodes[base + 2..base + 2 + count].copy_from_slice(&neighbors[..count]);
         self.nodes[base] = count as u32;
+    }
+
+    /// Byte stride of one node's Warren residual block:
+    /// `[min f32][step f32][scale f32][dim bytes]`.
+    ///
+    /// `scale = ℓ/‖v‖` is stored rather than recomputed because deriving it needs a pass over the
+    /// nibbles, and a scalar per-dimension pass costs more than the two SIMD dots the rest of the
+    /// rerank takes. Four bytes to delete a loop.
+    #[inline]
+    fn warren_res_stride(&self) -> usize {
+        12 + self.embedding_dim
+    }
+
+    /// `(min, step, scale, codes)` for a node's Warren residual — cold path, rerank only.
+    #[inline]
+    fn warren_res_at(&self, node_id: usize) -> (f32, f32, f32, &[u8]) {
+        let st = self.warren_res_stride();
+        let b = &self.warren_res[node_id * st..node_id * st + st];
+        let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        (f(0), f(4), f(8), &b[12..])
     }
 
     /// Byte stride of one node's flat LVQ4x8 code block:
@@ -1904,6 +1987,68 @@ impl HNSWIndex {
             // is NO retained f32 — the 8-bit residual code IS the rerank representation. `node_id`
             // is `lvq4x8_codes.len()` here because `push_node` is called in id order by every build
             // path, keeping the array index-aligned with the arena.
+            // Warren writes TurboRabit's arena block VERBATIM (so the walk is the same code) and,
+            // instead of the f32 copy, an 8-bit residual against TurboRabit's own reconstruction —
+            // taken in ROTATED space, which is where the rerank consumes it.
+            Storage::Warren => {
+                let tr = self
+                    .turborabit
+                    .as_ref()
+                    .expect("Storage::Warren requires fit_codebook before push_node");
+                let encode_input = self.rabitq_cosine_input(embedding);
+                let code = tr.encode(&encode_input);
+                self.nodes[v] = code.dtc_sq.to_bits();
+                self.nodes[v + 1] = code.f_rescale.to_bits();
+                let nw = nibble_words(self.embedding_dim);
+                let nib: &mut [u8] = bytemuck::cast_slice_mut(&mut self.nodes[v + 2..v + 2 + nw]);
+                for (i, &c) in code.codes.iter().enumerate() {
+                    nib[i / 2] |= c << (4 * (i % 2));
+                }
+                // residual = R·(x − c) − r_recon, quantized per-vector to 8 bits
+                let r_recon = tr.reconstruct_rotated(&code);
+                let centred: Vec<f32> = encode_input
+                    .iter()
+                    .zip(tr.centroid())
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let r_true = tr.rotate(&centred);
+                let e: Vec<f32> = r_true.iter().zip(&r_recon).map(|(a, b)| a - b).collect();
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &x in &e {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+                let step = if hi > lo { (hi - lo) / 255.0 } else { 0.0 };
+                // scale = ℓ/‖grid‖ — the factor `reconstruct_rotated` applies. Precomputed here so
+                // rerank never has to walk the nibbles to find it.
+                let l = code.dtc_sq.sqrt();
+                let cb = -(((1u32 << self.config.rabit_bits) - 1) as f32) / 2.0;
+                let gnorm = code
+                    .codes
+                    .iter()
+                    .map(|&u| {
+                        let g = u as f32 + cb;
+                        g * g
+                    })
+                    .sum::<f32>()
+                    .sqrt();
+                let scale = if gnorm > 0.0 && l > f32::EPSILON {
+                    l / gnorm
+                } else {
+                    0.0
+                };
+                self.warren_res.extend_from_slice(&lo.to_le_bytes());
+                self.warren_res.extend_from_slice(&step.to_le_bytes());
+                self.warren_res.extend_from_slice(&scale.to_le_bytes());
+                for &x in &e {
+                    let c = if step > 0.0 {
+                        (((x - lo) / step) + 0.5).floor().clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    self.warren_res.push(c);
+                }
+            }
             Storage::Lvq4x8 => {
                 // Encode (borrow of `self.lvq4x8` ends when `code` is returned), then flat-pack the
                 // block: [min1 step1 min2 step2][code1 bytes][code2 bytes]. Layout mirrors
@@ -2025,6 +2170,8 @@ impl HNSWIndex {
             turborabit: None,
             lvq4x8: None,
             lvq4x8_codes: Vec::new(),
+            warren_res: Vec::new(),
+            warren_rc: Vec::new(),
             ids: self.ids.clone(),
             contents: self.contents.clone(),
             metadata: self.metadata.clone(),
@@ -2156,6 +2303,18 @@ impl HNSWIndex {
             rabitq: self.rabitq.clone(),
             turboquant: self.turboquant.clone(),
             turborabit: self.turborabit.clone(),
+            warren_res: if self.warren_res.is_empty() {
+                Vec::new()
+            } else {
+                let ws = self.warren_res_stride();
+                let mut packed = vec![0u8; n * ws];
+                for (new, &old) in order.iter().enumerate() {
+                    packed[new * ws..new * ws + ws]
+                        .copy_from_slice(&self.warren_res[old * ws..old * ws + ws]);
+                }
+                packed
+            },
+            warren_rc: self.warren_rc.clone(),
             lvq4x8: self.lvq4x8.clone(),
             // Flat code buffer follows the same node permutation as the arena blocks, copied one
             // fixed-stride block at a time (NOT byte-by-byte — this is a Vec<u8> of stride blocks).
@@ -2206,6 +2365,8 @@ impl HNSWIndex {
             turborabit: self.turborabit.clone(),
             lvq4x8: self.lvq4x8.clone(),
             lvq4x8_codes: self.lvq4x8_codes.clone(),
+            warren_res: self.warren_res.clone(),
+            warren_rc: self.warren_rc.clone(),
             ids: self.ids.clone(),
             contents: self.contents.clone(),
             metadata: self
@@ -2302,6 +2463,8 @@ impl HNSWIndex {
             turborabit: snap.turborabit,
             lvq4x8: snap.lvq4x8,
             lvq4x8_codes: snap.lvq4x8_codes,
+            warren_res: snap.warren_res,
+            warren_rc: snap.warren_rc,
             ids: snap.ids,
             contents: snap.contents,
             metadata,
@@ -2342,13 +2505,13 @@ impl HNSWIndex {
         // f32 distances between the new node and existing ones — which it cannot read. So it is a
         // bulk-build-only mode: fail clearly here rather than deep in `get_embedding`. Build the
         // whole corpus at once (`build`/`build_parallel`), which has the f32 vectors in hand.
-        if self.config.storage == Storage::Lvq4x8 {
-            return Err(crate::RagError::InvalidInput(
-                "Storage::Lvq4x8 does not support incremental add() — it retains no f32 for exact \
+        if matches!(self.config.storage, Storage::Lvq4x8 | Storage::Warren) {
+            return Err(crate::RagError::InvalidInput(format!(
+                "Storage::{:?} does not support incremental add() — it retains no f32 for exact \
                  graph construction. Build the whole corpus at once via HNSWIndex::build / \
-                 build_parallel."
-                    .into(),
-            ));
+                 build_parallel.",
+                self.config.storage
+            )));
         }
 
         if document.embedding.iter().any(|v| !v.is_finite()) {
@@ -2422,13 +2585,13 @@ impl HNSWIndex {
         }
 
         // Bulk-build-only — see the identical guard in `add()`.
-        if self.config.storage == Storage::Lvq4x8 {
-            return Err(crate::RagError::InvalidInput(
-                "Storage::Lvq4x8 does not support incremental add() — it retains no f32 for exact \
+        if matches!(self.config.storage, Storage::Lvq4x8 | Storage::Warren) {
+            return Err(crate::RagError::InvalidInput(format!(
+                "Storage::{:?} does not support incremental add() — it retains no f32 for exact \
                  graph construction. Build the whole corpus at once via HNSWIndex::build / \
-                 build_parallel."
-                    .into(),
-            ));
+                 build_parallel.",
+                self.config.storage
+            )));
         }
 
         if embedding.iter().any(|v| !v.is_finite()) {
@@ -2594,7 +2757,48 @@ impl HNSWIndex {
             // which dominates the high-recall operating points. Only the head lines are
             // issued; `exact_distance` reads the vector sequentially, so the hardware
             // streamer covers the tail (same rationale as VECTOR_LINES above).
-            if self.config.storage == Storage::Lvq4x8 {
+            if self.config.storage == Storage::Warren {
+                // No f32: rescore against TurboRabit's reconstruction plus the 8-bit residual,
+                // entirely in ROTATED space so nothing here is O(dim²):
+                //     ⟨q,x⟩ = ⟨q,c⟩ + ⟨R·q, r_recon + e⟩,   R·q = rq + R·c
+                let tr = self
+                    .turborabit
+                    .as_ref()
+                    .expect("Storage::Warren rerank requires a fitted codebook");
+                let prepared = qprep
+                    .turborabit
+                    .expect("Storage::Warren rerank requires prepare_turborabit_query");
+                let dim = self.embedding_dim;
+                let cos_in = self.rabitq_cosine_input(query);
+                let rq_full: Vec<f32> = prepared
+                    .rq()
+                    .iter()
+                    .zip(&self.warren_rc)
+                    .map(|(a, b)| a + b)
+                    .collect();
+                let qc: f32 = cos_in.iter().zip(tr.centroid()).map(|(a, b)| a * b).sum();
+                // Two SIMD dots per candidate, no scalar per-dimension loop. Using turborabit's
+                // own identity `grid = u + c_B`:
+                //   ⟨rq, recon⟩ = scale·(⟨rq,u⟩ + c_B·Σrq) + lo·Σrq + step·⟨rq,res⟩
+                // A hand-rolled scalar unpack here cost 5.4 µs/candidate and made Warren 3x
+                // slower than TurboRabit despite an identical walk.
+                let cb = -(((1u32 << self.config.rabit_bits) - 1) as f32) / 2.0;
+                let sum_rq: f32 = rq_full.iter().sum();
+                let nw = nibble_words(dim);
+                for entry in found.iter_mut() {
+                    let v = entry.1 * self.stride + self.hdr;
+                    let nib: &[u8] = bytemuck::cast_slice(&self.nodes[v + 2..v + 2 + nw]);
+                    let (lo, step, scale, res) = self.warren_res_at(entry.1);
+                    let nibble_dot = crate::vector::simd::nibble_uint_dot_simd(&rq_full, nib);
+                    let byte_dot = crate::vector::simd::byte_uint_dot_simd(&rq_full, res);
+                    let acc =
+                        qc + scale * (nibble_dot + cb * sum_rq) + lo * sum_rq + step * byte_dot;
+                    entry.0 = match self.config.metric {
+                        DistanceMetric::L2 => (2.0 - 2.0 * acc).max(0.0),
+                        DistanceMetric::Cosine => (1.0 - acc).clamp(0.0, 2.0),
+                    };
+                }
+            } else if self.config.storage == Storage::Lvq4x8 {
                 // LVQ4x8 retains no f32: rescore the pool against the 8-bit residual
                 // reconstruction from the parallel code array (same cosine convention as the
                 // walk). This is what lets the mode drop `full` entirely — the residual IS the
@@ -3219,7 +3423,9 @@ impl HNSWIndex {
         &self,
         query: &[f32],
     ) -> Option<crate::vector::turborabit::PreparedQuery> {
-        if self.config.storage != Storage::TurboRabit {
+        // Warren's walk IS TurboRabit's, so it needs the same prepared query — and its rerank
+        // additionally needs `rq` to build `R·q`.
+        if !matches!(self.config.storage, Storage::TurboRabit | Storage::Warren) {
             return None;
         }
         let tr = self
@@ -3347,7 +3553,7 @@ impl HNSWIndex {
         // under L2, halved under cosine (both sides unit-normalized before encoding,
         // making `raw = 2·cosine_distance`). Must match
         // `TurboRabitQuantizer::estimate_dist_sq` exactly — guarded by the same tests.
-        if self.config.storage == Storage::TurboRabit {
+        if matches!(self.config.storage, Storage::TurboRabit | Storage::Warren) {
             let prepared = qprep.turborabit.expect(
                 "Storage::TurboRabit traversal requires a query prepared via prepare_turborabit_query",
             );
@@ -3930,6 +4136,8 @@ impl HNSWIndex {
             turborabit: None,
             lvq4x8: None,
             lvq4x8_codes: Vec::new(),
+            warren_res: Vec::new(),
+            warren_rc: Vec::new(),
             ids,
             contents: vec![String::new(); n],
             metadata: vec![None; n],
@@ -4972,6 +5180,89 @@ mod tests {
             format!("{err}").contains("does not support incremental add"),
             "expected a clear bulk-build-only error, got: {err}"
         );
+    }
+
+    /// Warren's defining properties: TurboRabit's walk, an 8-bit residual rerank, **no f32**.
+    ///
+    /// The arena assert is the load-bearing one — Warren's whole QPS case is that its hot path is
+    /// byte-identical to TurboRabit's. If the block ever diverges, the walk silently stops being
+    /// the cheap one and the mode's reason to exist is gone.
+    #[test]
+    fn warren_walks_like_turborabit_and_reranks_without_f32() {
+        let mut rng = StdRng::seed_from_u64(21);
+        let (dim, clusters, per) = (32, 6, 70);
+        let centers: Vec<Vec<f32>> = (0..clusters)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 5.0).collect())
+            .collect();
+        let base: Vec<Vec<f32>> = (0..clusters * per)
+            .map(|i| {
+                centers[i % clusters]
+                    .iter()
+                    .map(|x| x + rng.random::<f32>() * 0.3)
+                    .collect()
+            })
+            .collect();
+        let cfg = |storage| HNSWConfig {
+            metric: DistanceMetric::Cosine,
+            m: 12,
+            m0: 24,
+            ef_construction: 100,
+            ef_search: 100,
+            storage,
+            rabit_bits: 4,
+            rerank_candidates: 50,
+            seed: Some(4),
+            ..Default::default()
+        };
+        let warren = HNSWIndex::build_parallel(base.clone(), cfg(Storage::Warren));
+        let tr = HNSWIndex::build_parallel(base.clone(), cfg(Storage::TurboRabit));
+
+        // The hot block must match TurboRabit's exactly — same stride, same layout.
+        assert_eq!(
+            warren.stride, tr.stride,
+            "Warren's arena block must equal TurboRabit's"
+        );
+        assert!(warren.full.is_empty(), "Warren must retain no f32");
+        assert!(
+            !tr.full.is_empty(),
+            "TurboRabit does retain f32 (the thing Warren removes)"
+        );
+        assert_eq!(
+            warren.warren_res.len(),
+            base.len() * (12 + dim),
+            "one residual block per node"
+        );
+
+        // The rerank knob must work despite `full` being empty.
+        let mut w = warren;
+        w.set_rerank_candidates(100)
+            .expect("Warren reranks on its residual, not f32");
+
+        let k = 10;
+        let mut total = 0.0f32;
+        for (qi, q) in base.iter().enumerate().take(50) {
+            let got: HashSet<usize> = w
+                .search(q, k)
+                .expect("search")
+                .into_iter()
+                .filter_map(|r| r.id.parse::<usize>().ok())
+                .collect();
+            assert!(got.contains(&qi), "query {qi} must retrieve itself");
+            let mut exact: Vec<(f32, usize)> = base
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let d: f32 = v.iter().zip(q).map(|(a, b)| a * b).sum();
+                    let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    (-d / n.max(1e-12), i)
+                })
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: HashSet<usize> = exact.iter().take(k).map(|(_, i)| *i).collect();
+            total += truth.intersection(&got).count() as f32 / k as f32;
+        }
+        let recall = total / 50.0;
+        assert!(recall > 0.8, "Warren recall@10 = {:.3}", recall);
     }
 
     /// The Vamana builder must produce a *working single-layer index* that the ORDINARY search path

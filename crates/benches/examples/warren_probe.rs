@@ -159,6 +159,28 @@ fn main() {
             }
         }
     }
+    // Warren's ACTUAL rerank math: stay in rotated space so no O(dim^2) inverse rotation is
+    // needed per candidate.  <q,x> = <q,c> + <R.q, r_recon + e_rot>.  The residual is quantized
+    // in ROTATED space here (rotation is orthonormal so norms are preserved; it also tends to
+    // gaussianise the per-dimension distribution, which suits scalar quantization).
+    let rc = trq.rotate(trq.centroid());
+    let mut rot_full = vec![0f32; n * dim];
+    {
+        let (mut e3, mut r8d) = (vec![0f32; dim], vec![0f32; dim]);
+        for (i, v) in train.iter().enumerate() {
+            let code = trq.encode(v);
+            let r_recon = trq.reconstruct_rotated(&code);
+            let centred: Vec<f32> = v.iter().zip(trq.centroid()).map(|(a, b)| a - b).collect();
+            let r_true = trq.rotate(&centred);
+            for d in 0..dim {
+                e3[d] = r_true[d] - r_recon[d];
+            }
+            quant_recon(&e3, 256, &mut r8d);
+            for d in 0..dim {
+                rot_full[i * dim + d] = r_recon[d] + r8d[d];
+            }
+        }
+    }
     let cells = (n * dim) as f64;
     println!(
         "turborabit{bits} recon MSE={:.3e}  +8bit residual={:.3e}",
@@ -192,12 +214,15 @@ fn main() {
     println!("turborabit{bits} walk, M={mm} efc={efc}, pool from ef=1000\n");
     println!(
         "{:>6}{:>11}{:>11}{:>11}{:>11}{:>11}",
-        "POOL", "f32(gate)", "norr(gate)", "lvq8", "lvq4+8", "tr+8bit"
+        "POOL", "f32(gate)", "norr(gate)", "lvq4+8", "tr+8bit", "tr+8 rot"
     );
 
     for pool in [200usize, 500, 1000] {
-        let (mut hf, mut hn, mut h8, mut h48, mut htr) = (0usize, 0, 0, 0, 0);
+        let (mut hf, mut hn, mut h8, mut h48, mut htr, mut hrot) = (0usize, 0, 0, 0, 0, 0);
+        let _ = &h8;
         for (q, gt) in queries.iter().zip(&truth) {
+            let rq_full = trq.rotate(q);
+            let qc = dot(q, trq.centroid());
             let cand: Vec<usize> = index
                 .search(q, pool)
                 .expect("search")
@@ -213,15 +238,18 @@ fn main() {
             h8 += top_k_hits(&cand, k, gt, |i| dot(q, &lvq8[i * dim..(i + 1) * dim]));
             h48 += top_k_hits(&cand, k, gt, |i| dot(q, &lvq48[i * dim..(i + 1) * dim]));
             htr += top_k_hits(&cand, k, gt, |i| dot(q, &trres[i * dim..(i + 1) * dim]));
+            hrot += top_k_hits(&cand, k, gt, |i| {
+                qc + dot(&rq_full, &rot_full[i * dim..(i + 1) * dim])
+            });
         }
         let d = (nq * k) as f64;
         println!(
             "{pool:>6}{:>11.4}{:>11.4}{:>11.4}{:>11.4}{:>11.4}",
             hf as f64 / d,
             hn as f64 / d,
-            h8 as f64 / d,
             h48 as f64 / d,
-            htr as f64 / d
+            htr as f64 / d,
+            hrot as f64 / d
         );
     }
     println!("\nlvq8 ~= f32  -> Warren is 384+768 = 1152 B/vec, 384 B hot path.");
