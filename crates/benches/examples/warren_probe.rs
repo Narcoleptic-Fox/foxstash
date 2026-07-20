@@ -181,6 +181,30 @@ fn main() {
             }
         }
     }
+    // How many residual bits does it actually take to match f32 rerank? 8 was inherited from
+    // LVQ4x8, never measured. Wider costs memory but Warren has memory to spare: at 768-d the
+    // residual is `bits/8 * dim` bytes against f32's 3072.
+    let widths: Vec<u32> = env("RESBITS", "8,10,12,16")
+        .split(',')
+        .map(|x| x.parse().unwrap())
+        .collect();
+    let mut by_width: Vec<(u32, Vec<f32>)> = Vec::new();
+    for &w in &widths {
+        let levels = 1u32 << w;
+        let mut recon = vec![0f32; n * dim];
+        let (mut e4, mut r8e) = (vec![0f32; dim], vec![0f32; dim]);
+        for (i, v) in train.iter().enumerate() {
+            let base = trq.reconstruct(&trq.encode(v));
+            for d in 0..dim {
+                e4[d] = v[d] - base[d];
+            }
+            quant_recon(&e4, levels, &mut r8e);
+            for d in 0..dim {
+                recon[i * dim + d] = base[d] + r8e[d];
+            }
+        }
+        by_width.push((w, recon));
+    }
     let cells = (n * dim) as f64;
     println!(
         "turborabit{bits} recon MSE={:.3e}  +8bit residual={:.3e}",
@@ -243,6 +267,21 @@ fn main() {
             });
         }
         let d = (nq * k) as f64;
+        let mut wcols = String::new();
+        for (w, recon) in &by_width {
+            let mut h = 0usize;
+            for (q, gt) in queries.iter().zip(&truth) {
+                let cand: Vec<usize> = index
+                    .search(q, pool)
+                    .expect("search")
+                    .into_iter()
+                    .filter_map(|r| r.id.parse::<usize>().ok())
+                    .collect();
+                h += top_k_hits(&cand, k, gt, |i| dot(q, &recon[i * dim..(i + 1) * dim]));
+            }
+            wcols.push_str(&format!("  {}b={:.4}", w, h as f64 / (nq * k) as f64));
+        }
+        println!("{pool:>6} residual widths:{wcols}");
         println!(
             "{pool:>6}{:>11.4}{:>11.4}{:>11.4}{:>11.4}{:>11.4}",
             hf as f64 / d,

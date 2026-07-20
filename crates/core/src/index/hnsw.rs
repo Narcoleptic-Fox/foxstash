@@ -1826,23 +1826,43 @@ impl HNSWIndex {
     }
 
     /// Byte stride of one node's Warren residual block:
-    /// `[min f32][step f32][scale f32][dim bytes]`.
+    /// `[min1 f32][step1 f32][scale f32][min2 f32][step2 f32][dim bytes L1][dim bytes L2]`.
+    ///
+    /// **Two 8-bit levels, not one.** A single 8-bit residual left Warren 0.002 recall short of
+    /// exact f32 rerank — enough to miss the 0.99 threshold and, via the cliff, read as a 25% QPS
+    /// loss. Measured on coco at pool=500 against an f32 ceiling of 0.9948: 8 bits → 0.9935,
+    /// 10 → 0.9944, **12 → 0.9948 (exact match)**, 16 → no further gain.
+    ///
+    /// 12 bits flat would need bit-packing; 16 flat would need a `u16` SIMD kernel. Two 8-bit
+    /// levels reuse `byte_uint_dot_simd` untouched and, because each level rescales to its own
+    /// range, are typically *better* than flat 16 for the same bits — the same reason LVQ4x8's
+    /// 4+8 beat a standalone 8.
     ///
     /// `scale = ℓ/‖v‖` is stored rather than recomputed because deriving it needs a pass over the
     /// nibbles, and a scalar per-dimension pass costs more than the two SIMD dots the rest of the
     /// rerank takes. Four bytes to delete a loop.
     #[inline]
     fn warren_res_stride(&self) -> usize {
-        12 + self.embedding_dim
+        20 + 2 * self.embedding_dim
     }
 
-    /// `(min, step, scale, codes)` for a node's Warren residual — cold path, rerank only.
+    /// `(min1, step1, scale, min2, step2, level1, level2)` — cold path, rerank only.
     #[inline]
-    fn warren_res_at(&self, node_id: usize) -> (f32, f32, f32, &[u8]) {
+    #[allow(clippy::type_complexity)]
+    fn warren_res_at(&self, node_id: usize) -> (f32, f32, f32, f32, f32, &[u8], &[u8]) {
         let st = self.warren_res_stride();
+        let d = self.embedding_dim;
         let b = &self.warren_res[node_id * st..node_id * st + st];
         let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        (f(0), f(4), f(8), &b[12..])
+        (
+            f(0),
+            f(4),
+            f(8),
+            f(12),
+            f(16),
+            &b[20..20 + d],
+            &b[20 + d..20 + 2 * d],
+        )
     }
 
     /// Byte stride of one node's flat LVQ4x8 code block:
@@ -2013,12 +2033,35 @@ impl HNSWIndex {
                     .collect();
                 let r_true = tr.rotate(&centred);
                 let e: Vec<f32> = r_true.iter().zip(&r_recon).map(|(a, b)| a - b).collect();
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for &x in &e {
-                    lo = lo.min(x);
-                    hi = hi.max(x);
-                }
-                let step = if hi > lo { (hi - lo) / 255.0 } else { 0.0 };
+                // Level 1 over the residual, then level 2 over what level 1 leaves. Each level
+                // rescales to its own range, which is why 8+8 reaches the f32 ceiling where a
+                // single 8 does not.
+                let quant = |v: &[f32]| -> (f32, f32, Vec<u8>) {
+                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for &x in v {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                    let step = if hi > lo { (hi - lo) / 255.0 } else { 0.0 };
+                    let codes = v
+                        .iter()
+                        .map(|&x| {
+                            if step > 0.0 {
+                                (((x - lo) / step) + 0.5).floor().clamp(0.0, 255.0) as u8
+                            } else {
+                                0
+                            }
+                        })
+                        .collect();
+                    (lo, step, codes)
+                };
+                let (lo1, step1, c1) = quant(&e);
+                let e2: Vec<f32> = e
+                    .iter()
+                    .zip(&c1)
+                    .map(|(&x, &c)| x - (lo1 + c as f32 * step1))
+                    .collect();
+                let (lo2, step2, c2) = quant(&e2);
                 // scale = ℓ/‖grid‖ — the factor `reconstruct_rotated` applies. Precomputed here so
                 // rerank never has to walk the nibbles to find it.
                 let l = code.dtc_sq.sqrt();
@@ -2037,17 +2080,13 @@ impl HNSWIndex {
                 } else {
                     0.0
                 };
-                self.warren_res.extend_from_slice(&lo.to_le_bytes());
-                self.warren_res.extend_from_slice(&step.to_le_bytes());
+                self.warren_res.extend_from_slice(&lo1.to_le_bytes());
+                self.warren_res.extend_from_slice(&step1.to_le_bytes());
                 self.warren_res.extend_from_slice(&scale.to_le_bytes());
-                for &x in &e {
-                    let c = if step > 0.0 {
-                        (((x - lo) / step) + 0.5).floor().clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    self.warren_res.push(c);
-                }
+                self.warren_res.extend_from_slice(&lo2.to_le_bytes());
+                self.warren_res.extend_from_slice(&step2.to_le_bytes());
+                self.warren_res.extend_from_slice(&c1);
+                self.warren_res.extend_from_slice(&c2);
             }
             Storage::Lvq4x8 => {
                 // Encode (borrow of `self.lvq4x8` ends when `code` is returned), then flat-pack the
@@ -2777,9 +2816,10 @@ impl HNSWIndex {
                     .map(|(a, b)| a + b)
                     .collect();
                 let qc: f32 = cos_in.iter().zip(tr.centroid()).map(|(a, b)| a * b).sum();
-                // Two SIMD dots per candidate, no scalar per-dimension loop. Using turborabit's
+                // Three SIMD dots per candidate, no scalar per-dimension loop. Using turborabit's
                 // own identity `grid = u + c_B`:
-                //   ⟨rq, recon⟩ = scale·(⟨rq,u⟩ + c_B·Σrq) + lo·Σrq + step·⟨rq,res⟩
+                //   ⟨rq, recon⟩ = scale·(⟨rq,u⟩ + c_B·Σrq) + (lo1+lo2)·Σrq
+                //                 + step1·⟨rq,L1⟩ + step2·⟨rq,L2⟩
                 // A hand-rolled scalar unpack here cost 5.4 µs/candidate and made Warren 3x
                 // slower than TurboRabit despite an identical walk.
                 let cb = -(((1u32 << self.config.rabit_bits) - 1) as f32) / 2.0;
@@ -2788,11 +2828,15 @@ impl HNSWIndex {
                 for entry in found.iter_mut() {
                     let v = entry.1 * self.stride + self.hdr;
                     let nib: &[u8] = bytemuck::cast_slice(&self.nodes[v + 2..v + 2 + nw]);
-                    let (lo, step, scale, res) = self.warren_res_at(entry.1);
+                    let (lo1, step1, scale, lo2, step2, l1, l2) = self.warren_res_at(entry.1);
                     let nibble_dot = crate::vector::simd::nibble_uint_dot_simd(&rq_full, nib);
-                    let byte_dot = crate::vector::simd::byte_uint_dot_simd(&rq_full, res);
-                    let acc =
-                        qc + scale * (nibble_dot + cb * sum_rq) + lo * sum_rq + step * byte_dot;
+                    let d1 = crate::vector::simd::byte_uint_dot_simd(&rq_full, l1);
+                    let d2 = crate::vector::simd::byte_uint_dot_simd(&rq_full, l2);
+                    let acc = qc
+                        + scale * (nibble_dot + cb * sum_rq)
+                        + (lo1 + lo2) * sum_rq
+                        + step1 * d1
+                        + step2 * d2;
                     entry.0 = match self.config.metric {
                         DistanceMetric::L2 => (2.0 - 2.0 * acc).max(0.0),
                         DistanceMetric::Cosine => (1.0 - acc).clamp(0.0, 2.0),
@@ -5229,7 +5273,7 @@ mod tests {
         );
         assert_eq!(
             warren.warren_res.len(),
-            base.len() * (12 + dim),
+            base.len() * (20 + 2 * dim),
             "one residual block per node"
         );
 
