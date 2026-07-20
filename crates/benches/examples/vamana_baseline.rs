@@ -15,7 +15,7 @@
 //!       RERANK=200
 //! Run:  VECS_DIR=<dir> cargo run -p foxstash-benches --example vamana_baseline --release
 
-use foxstash_core::index::hnsw::{DistanceMetric, HNSWConfig, HNSWIndex, Storage};
+use foxstash_core::index::hnsw::{BuildStrategy, DistanceMetric, HNSWConfig, HNSWIndex, Storage};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -109,12 +109,21 @@ fn main() {
         rerank_candidates: rerank,
         vamana_alpha: alpha,
         ml,
+        // The parallel builder's ZeroNode is a fixed [PointId; M0_MAX=64] array, so it caps at
+        // m0<=64 (i.e. M<=32). hnswlib's best coco arm is M=48. Sequential has no such cap — ~5x
+        // slower, but it answers whether the cap costs us anything before we touch the constant.
+        build_strategy: if env("SEQ", "0") == "1" {
+            BuildStrategy::Sequential
+        } else {
+            BuildStrategy::Parallel
+        },
         seed: Some(7),
         ..Default::default()
     };
     // Same data, same metric, same storage, same degree budget — only the GRAPH differs.
     let mut index = match builder.as_str() {
         "vamana" => HNSWIndex::build_vamana(train, cfg),
+        _ if env("SEQ", "0") == "1" => HNSWIndex::build(train, cfg),
         _ => HNSWIndex::build_parallel(train, cfg),
     };
     println!(
@@ -140,34 +149,43 @@ fn main() {
     }
     println!("\nAt MATCHED RECALL, compare dist/query (graph) and ns/dist (inner loop).\n");
     println!(
-        "{:>6}{:>12}{:>13}{:>11}{:>10}",
-        "ef", "recall@100", "dist/query", "ns/dist", "QPS"
+        "{:>12}{:>11}{:>13}{:>11}{:>10}",
+        "ef/rerank", "recall@100", "dist/query", "ns/dist", "QPS"
     );
 
-    for ef in [10usize, 20, 50, 100, 200, 500, 800] {
-        index.set_ef_search(ef);
-        let mut searcher = index.searcher();
-        searcher.reset_stats();
-        let t = Instant::now();
-        let mut hits = 0usize;
-        for (q, gt) in queries.iter().zip(&truth) {
-            let got: HashSet<usize> = searcher
-                .search(q, k)
-                .expect("search")
-                .into_iter()
-                .filter_map(|r| r.id.parse::<usize>().ok())
-                .collect();
-            hits += gt.intersection(&got).count();
+    let reranks: Vec<usize> = env("RERANKS", "200")
+        .split(',')
+        .map(|x| x.parse().unwrap())
+        .collect();
+    for ef in [200usize, 500, 800, 1200] {
+        for &rr in &reranks {
+            if rerank > 0 {
+                index.set_rerank_candidates(rr).expect("set rerank");
+            }
+            index.set_ef_search(ef);
+            let mut searcher = index.searcher();
+            searcher.reset_stats();
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for (q, gt) in queries.iter().zip(&truth) {
+                let got: HashSet<usize> = searcher
+                    .search(q, k)
+                    .expect("search")
+                    .into_iter()
+                    .filter_map(|r| r.id.parse::<usize>().ok())
+                    .collect();
+                hits += gt.intersection(&got).count();
+            }
+            let secs = t.elapsed().as_secs_f64();
+            let calls = searcher.distance_calls();
+            println!(
+                "{ef:>6}/{rr:<5}{:>11.4}{:>13.0}{:>11.1}{:>10.0}",
+                hits as f64 / (nq * k) as f64,
+                calls as f64 / nq as f64,
+                secs * 1e9 / calls as f64,
+                nq as f64 / secs
+            );
         }
-        let secs = t.elapsed().as_secs_f64();
-        let calls = searcher.distance_calls();
-        println!(
-            "{ef:>6}{:>12.4}{:>13.0}{:>11.1}{:>10.0}",
-            hits as f64 / (nq * k) as f64,
-            calls as f64 / nq as f64,
-            secs * 1e9 / calls as f64,
-            nq as f64 / secs
-        );
     }
     println!(
         "\ndist/query = is the GRAPH better.  ns/dist = is the INNER LOOP better.\n\
