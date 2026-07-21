@@ -5,12 +5,19 @@
 //! directions carrying the ranking signal and drops the rest. The two axes multiply —
 //! `bytes/vector = dims × bits/dim` — so projection composes with any [`Storage`] mode.
 //!
-//! Motivation is measured, not assumed. `ns/dist` scales near-linearly with bytes-per-vector on
-//! this workload (bandwidth-bound; see `docs/lessons`/experiments), so halving `d'` roughly halves
-//! the walk's per-distance cost. And on coco/nomic a plain PCA holds recall to `d'=384`
-//! (pool-recall 0.9981) but *loses* it at 256 (0.9867) — so 384/512 are the cheap, safe settings
-//! and 256 would need a learned query-aware projection (Intel SVS's LeanVec), which is a separate,
-//! distribution-risky upgrade.
+//! `ns/dist` scales near-linearly with bytes-per-vector on this workload (bandwidth-bound), so a
+//! smaller `d'` genuinely cuts the *per-distance* cost, and a plain PCA preserves brute-force
+//! pool-recall to `d'=384` on coco/nomic (0.9981, vs 0.9867 at 256).
+//!
+//! ⚠️ **But it does NOT net-win as a walk accelerator through a real HNSW graph** — measured, not
+//! assumed (`projection_graph` bench). A graph in projected space *navigates* worse (the dropped
+//! dimensions are the discriminating ones), so recovering recall needs a large candidate pool,
+//! which forces an expensive `ef_search` AND an expensive full-`dim` rerank. On coco the projected
+//! path came in ~1.8× *slower* than plain 768-d f32 at matched recall. So this type is kept —
+//! it is correct, validated, and cheap — but it is **not** currently wired into the index. Two
+//! unmeasured variants could rescue it: a learned IP-preserving projection (Intel SVS's LeanVec,
+//! which may keep navigation structure PCA discards), or building the graph on *full* distances and
+//! walking on the projection. Until one is shown to win, `PcaProjection` is a component, not a mode.
 //!
 //! # The MIPS-preserving detail
 //!
