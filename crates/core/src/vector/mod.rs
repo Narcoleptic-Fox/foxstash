@@ -50,6 +50,7 @@
 
 pub mod lvq4x8;
 pub mod ops;
+pub mod projection;
 pub mod rabitq;
 pub mod simd;
 pub mod turboquant;
