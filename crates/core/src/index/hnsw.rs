@@ -1797,6 +1797,30 @@ impl HNSWIndex {
         &self.nodes[base + 2..base + 2 + count]
     }
 
+    /// Layer-0 out-neighbours of a node — the graph structure itself, exposed for experiments that
+    /// walk the graph with a *different* distance representation than it was built on (e.g. testing
+    /// whether a good graph navigates well with projected distances). Not a hot-path API.
+    pub fn neighbors_l0(&self, node_id: usize) -> &[u32] {
+        self.get_neighbors_l0(node_id)
+    }
+
+    /// A node's stored f32 vector (`Storage::F32` only) — companion to [`Self::neighbors_l0`] for
+    /// graph-structure experiments. Panics under quantized storage (no exact vector exists).
+    pub fn embedding_of(&self, node_id: usize) -> &[f32] {
+        assert_eq!(
+            self.config.storage,
+            Storage::F32,
+            "embedding_of requires Storage::F32"
+        );
+        self.get_embedding(node_id)
+    }
+
+    /// The original insertion-order row index this node maps back to (`build_parallel` shuffles
+    /// internally). For scoring an experiment's results against row-indexed ground truth.
+    pub fn original_row(&self, node_id: usize) -> usize {
+        self.ids[node_id].parse().expect("row-index id")
+    }
+
     /// True if `node_id` already links to `neighbor` at layer 0.
     #[inline]
     fn l0_contains(&self, node_id: usize, neighbor: u32) -> bool {
