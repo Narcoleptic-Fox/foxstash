@@ -9,15 +9,19 @@
 //! smaller `d'` genuinely cuts the *per-distance* cost, and a plain PCA preserves brute-force
 //! pool-recall to `d'=384` on coco/nomic (0.9981, vs 0.9867 at 256).
 //!
-//! ⚠️ **But it does NOT net-win as a walk accelerator through a real HNSW graph** — measured, not
-//! assumed (`projection_graph` bench). A graph in projected space *navigates* worse (the dropped
-//! dimensions are the discriminating ones), so recovering recall needs a large candidate pool,
-//! which forces an expensive `ef_search` AND an expensive full-`dim` rerank. On coco the projected
-//! path came in ~1.8× *slower* than plain 768-d f32 at matched recall. So this type is kept —
-//! it is correct, validated, and cheap — but it is **not** currently wired into the index. Two
-//! unmeasured variants could rescue it: a learned IP-preserving projection (Intel SVS's LeanVec,
-//! which may keep navigation structure PCA discards), or building the graph on *full* distances and
-//! walking on the projection. Until one is shown to win, `PcaProjection` is a component, not a mode.
+//! ⚠️ **How the graph is built matters more than the projection itself.** Two experiments:
+//!
+//! - `projection_graph` — graph built *in* projected space (bad edges + fuzzy walk): navigates
+//!   badly, needs a huge pool, **~1.8× slower** than plain 768-d f32 at matched recall. Dead.
+//! - `lean_warren` — graph built on **full** distances, only *walked* with projected distances
+//!   (good edges, cheap walk): navigation survives (dist/query comparable to the full walk), and it
+//!   comes in **~8–13% faster** on coco at matched recall. The projection never killed navigation;
+//!   bad edges did.
+//!
+//! So the payoff is real but modest on coco (768→384 is only 2×), and it *scales with dimension* —
+//! larger on 1536-d embeddings (4× reduction). Realising it needs an arena that stores the projected
+//! vector for the walk while retaining a full-dim rerank representation (Warren's residual) — the
+//! "lean-warren" mode. Until that lands, `PcaProjection` is a validated **component**, not a mode.
 //!
 //! # The MIPS-preserving detail
 //!
