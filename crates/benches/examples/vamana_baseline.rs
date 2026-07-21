@@ -44,8 +44,16 @@ fn main() {
         .split_whitespace()
         .map(|x| x.parse().unwrap())
         .collect();
-    let (n_all, dim, nq, gtk) = (m[0], m[1], m[2], m[3]);
+    let (n_all, dim_full, nq, gtk) = (m[0], m[1], m[2], m[3]);
     let k = 100usize;
+
+    // DIM prefix-truncation, to answer bandwidth-bound vs latency-bound. A nomic-768 PREFIX is not
+    // a valid embedding — recall becomes meaningless — but ns/dist is a pure per-distance TIMING,
+    // valid regardless of what the vectors mean. If ns/dist scales with DIM we are bandwidth-bound
+    // (→ LeanVec: fewer dims); if it stays flat we are fetch-latency-bound (→ FastScan: batch the
+    // random reads). Renormalise the prefix so cosine still has unit vectors to walk on.
+    let dim: usize = env("DIM", &dim_full.to_string()).parse().unwrap();
+    assert!(dim <= dim_full);
 
     let (mm, efc): (usize, usize) = (
         env("M", "16").parse().unwrap(),
@@ -69,13 +77,23 @@ fn main() {
         env("RERANK", "200").parse().unwrap()
     };
 
+    let prefix = |r: &[f32]| {
+        let mut v = r[..dim].to_vec();
+        let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n > 0.0 {
+            for x in &mut v {
+                *x /= n;
+            }
+        }
+        v
+    };
     let train: Vec<Vec<f32>> = read_f32(&format!("{dir}/train.bin"))
-        .chunks_exact(dim)
-        .map(|r| r.to_vec())
+        .chunks_exact(dim_full)
+        .map(|r| prefix(r))
         .collect();
     let queries: Vec<Vec<f32>> = read_f32(&format!("{dir}/test.bin"))
-        .chunks_exact(dim)
-        .map(|r| r.to_vec())
+        .chunks_exact(dim_full)
+        .map(|r| prefix(r))
         .collect();
     let truth: Vec<HashSet<usize>> = read_i32(&format!("{dir}/gt.bin"))
         .chunks_exact(gtk)
