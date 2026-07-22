@@ -228,6 +228,12 @@ impl TurboRabitQuantizer {
         self.total_bits
     }
 
+    /// The shared orthonormal rotation `R`, row-major `dim×dim` (`R[j*dim + d]`). Exposed so callers can
+    /// apply `R·(q−c)` themselves (e.g. on a GPU) instead of going through [`Self::rotate`] per query.
+    pub fn rotation(&self) -> &[f32] {
+        &self.rotation
+    }
+
     /// `c_B = −(2^B − 1)/2` — the signed-grid offset.
     #[inline]
     fn cb(&self) -> f32 {

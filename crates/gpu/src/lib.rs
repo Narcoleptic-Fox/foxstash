@@ -177,6 +177,33 @@ fn scan_turborabit_tiled(
     }
 }
 
+/// GPU query rotation: `rq_t[j][q] = Σ_d R[j][d]·centered[q][d]` — the `R·(q−c)` that TR4/Warren need for
+/// rotated space, done on device instead of a per-query CPU `O(dim²)` matvec (measured ~half the coarse-scan
+/// time). Queries are centred on the CPU (cheap `O(dim)`) and uploaded; the output is `[dim][b]`, ready for
+/// the tiled scan. One thread per `(j, q)` output element streams `R`'s row `j` and query `q` contiguously.
+#[cube(launch_unchecked)]
+fn rotate_queries(
+    centered: &Array<f32>,
+    r_mat: &Array<f32>,
+    out: &mut Array<f32>,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+) {
+    let pos = ABSOLUTE_POS; // 0..dim*b
+    if pos < (dim * b) as usize {
+        let (bb, dd) = (b as usize, dim as usize);
+        let j = pos / bb;
+        let q = pos % bb;
+        let rrow = j * dd;
+        let qrow = q * dd;
+        let mut acc = 0.0f32;
+        for d in 0..dd {
+            acc += r_mat[rrow + d] * centered[qrow + d];
+        }
+        out[j * bb + q] = acc;
+    }
+}
+
 /// GPU exact f32 rerank: one thread per (query, candidate) computes the exact dot with the candidate's
 /// full-precision vector (row-major `[n][dim]`), moving the `O(C·dim)` rerank off the CPU. Mode-agnostic —
 /// the query is used directly, **no rotation** — so it fully uncaps SQ8 (which needs none). OOB/padded
@@ -385,6 +412,11 @@ enum Mode {
         dtc_sq: cubecl::server::Handle,
         f_rescale: cubecl::server::Handle,
         cpw: u32,
+        /// The rotation `R` (row-major `[dim][dim]`) on the GPU, for the on-device query rotation.
+        r_w: cubecl::server::Handle,
+        /// Column sums of `R` (`colsum_r[d] = Σ_j R[j][d]`), so `cb_sum = c_B·Σ rq = c_B·Σ (q−c)·colsum_r`
+        /// stays an `O(dim)` CPU dot instead of needing the rotated query summed on the GPU.
+        colsum_r: Vec<f32>,
     },
 }
 
@@ -540,14 +572,31 @@ impl GpuFlatIndex {
             fr[i] = code.f_rescale;
         }
 
+        // Upload R for the on-device rotation, and precompute its column sums for the cheap CPU cb_sum.
+        let r = quant.rotation();
+        let mut colsum_r = vec![0f32; dim];
+        for j in 0..dim {
+            for d in 0..dim {
+                colsum_r[d] += r[j * dim + d];
+            }
+        }
+
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
         let dtc_sq = client.create(cubecl::bytes::Bytes::from_elems(dtc));
         let f_rescale = client.create(cubecl::bytes::Bytes::from_elems(fr));
+        let r_w = client.create(cubecl::bytes::Bytes::from_elems(r.to_vec()));
         Self {
             client,
             corpus_w,
-            mode: Mode::TurboRabit { quant: Box::new(quant), dtc_sq, f_rescale, cpw: cpw as u32 },
+            mode: Mode::TurboRabit {
+                quant: Box::new(quant),
+                dtc_sq,
+                f_rescale,
+                cpw: cpw as u32,
+                r_w,
+                colsum_r,
+            },
             ids,
             n,
             dim,
@@ -635,28 +684,47 @@ impl GpuFlatIndex {
                     );
                 }
             }
-            Mode::TurboRabit { quant, dtc_sq, f_rescale, cpw } => {
-                // Per query: rotate into TurboRabit space (rq to [dim][b]) and fold the grid-offset cb_sum.
+            Mode::TurboRabit { quant, dtc_sq, f_rescale, cpw, r_w, colsum_r } => {
+                // Centre each query on the CPU (O(dim), cheap) and fold cb_sum via colsum_r (also O(dim));
+                // the expensive R·(q−c) rotation is done on the GPU (rotate_queries), not per-query on CPU.
+                let cb = -(((1u32 << quant.total_bits()) - 1) as f32) / 2.0;
+                let centroid = quant.centroid();
+                let mut centered = vec![0f32; dim * b];
                 let mut cbs = vec![0f32; b];
                 for (qi, q) in chunk.iter().enumerate() {
-                    let prep = quant.prepare_query(q);
-                    for (d, &r) in prep.rq().iter().enumerate() {
-                        qt[d * b + qi] = r;
+                    let mut s = 0.0f32;
+                    for d in 0..dim {
+                        let cd = q[d] - centroid[d];
+                        centered[qi * dim + d] = cd;
+                        s += cd * colsum_r[d];
                     }
-                    cbs[qi] = prep.cb_sum();
+                    cbs[qi] = cb * s;
                 }
                 let cw = *cpw as usize;
                 let bpc = 32u32 / cpw;
                 let mask = (1u32 << bpc) - 1;
-                let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                let cenh = self.client.create(cubecl::bytes::Bytes::from_elems(centered));
                 let cbh = self.client.create(cubecl::bytes::Bytes::from_elems(cbs));
+                // GPU rotation: centered [b][dim] → rq_t [dim][b].
+                let rqth = self.client.empty(dim * b * core::mem::size_of::<f32>());
+                let rot_count = CubeCount::Static(((dim * b) as u32).div_ceil(threads), 1, 1);
                 let tiled_count = CubeCount::Static((n as u32).div_ceil(threads), 1, 1);
                 unsafe {
+                    rotate_queries::launch_unchecked(
+                        &self.client,
+                        rot_count,
+                        CubeDim::new_1d(threads),
+                        ArrayArg::from_raw_parts(cenh, b * dim),
+                        ArrayArg::from_raw_parts(r_w.clone(), dim * dim),
+                        ArrayArg::from_raw_parts(rqth.clone(), dim * b),
+                        b as u32,
+                        dim as u32,
+                    );
                     scan_turborabit_tiled::launch_unchecked(
                         &self.client,
                         tiled_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(qh, b * dim),
+                        ArrayArg::from_raw_parts(rqth, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / cw)),
                         ArrayArg::from_raw_parts(dtc_sq.clone(), n),
                         ArrayArg::from_raw_parts(f_rescale.clone(), n),
