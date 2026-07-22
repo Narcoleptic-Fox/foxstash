@@ -14,7 +14,7 @@
 use cubecl::prelude::*;
 use foxstash_core::vector::rabitq::RaBitQuantizer;
 use foxstash_core::vector::turborabit::TurboRabitQuantizer;
-use foxstash_core::SearchResult;
+pub use foxstash_core::SearchResult;
 
 type Rt = cubecl::wgpu::WgpuRuntime;
 type Client = ComputeClient<Rt>;
@@ -693,6 +693,61 @@ impl GpuFlatIndex {
         out_all
     }
 
+    /// Two-stage search (**1c**): coarse GPU scan → top-`rerank_c` candidates → exact f32 rerank → top-`k`.
+    /// The coarse stage ranks by the quantized mode's score; the rerank rescores just the small candidate
+    /// pool against the full-precision `vecs` (exact dot), recovering the recall the coarse quantizer lost.
+    /// Because the rerank recomputes an exact dot, it is correct for *any* coarse mode (the mode only picks
+    /// which candidates enter the pool). `vecs` must be the corpus the index was built from. Falls back to
+    /// [`search_batch`](Self::search_batch) when `rerank_c <= k` (nothing to refine).
+    ///
+    /// This is the flat-index form of Warren's two-phase idea. Warren avoids retaining f32 by reranking
+    /// against an 8-bit residual (⅓ less memory); here f32 is read only for the `rerank_c` candidates, and
+    /// establishes the recall ceiling the residual variant would approximate.
+    pub fn search_batch_reranked(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+        vecs: &[Vec<f32>],
+    ) -> Vec<Vec<SearchResult>> {
+        if rerank_c <= k {
+            return self.search_batch(queries, k);
+        }
+        let n_real = self.ids.len();
+        let mut out_all = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for chunk in queries.chunks(batch) {
+            let b = chunk.len();
+            let oh = self.scan_chunk(chunk, b);
+            // coarse stage: keep the top rerank_c candidate *indices* (scores are recomputed exactly below).
+            let (_os, oi) = self.topk_pipeline(oh, b, rerank_c);
+            let ib = self.client.read_one(oi).unwrap();
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
+            for (qi, q) in chunk.iter().enumerate() {
+                let mut scored: Vec<(f32, usize)> = idxs[qi * rerank_c..(qi + 1) * rerank_c]
+                    .iter()
+                    .map(|&i| i as usize)
+                    .filter(|&i| i < n_real)
+                    .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
+                    .collect();
+                scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                scored.truncate(k);
+                out_all.push(
+                    scored
+                        .into_iter()
+                        .map(|(score, i)| SearchResult {
+                            id: self.ids[i].clone(),
+                            content: String::new(),
+                            score,
+                            metadata: None,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        out_all
+    }
+
     /// Turn the GPU's unsorted top-k (scores + row indices) into sorted `SearchResult`s, dropping any
     /// padded row (index >= real count) that a `k > n` query could surface.
     fn assemble(&self, scores: &[f32], idxs: &[u32]) -> Vec<SearchResult> {
@@ -919,5 +974,49 @@ mod tests {
             let a = agree as f64 / (nq * k) as f64;
             assert!(a > 0.95, "GPU TurboRabit-{bits} != CPU estimator ({a:.3}) — kernel bug");
         }
+    }
+
+    /// Two-stage rerank (1c): exact f32 rerank of the coarse top-C must recover recall — reranked ≥ plain,
+    /// and near-exact since the pool is rescored exactly. Uses TR4 (the coarse mode 1c targets).
+    #[test]
+    fn rerank_recovers_recall() {
+        let (n, dim, k, c) = (3000usize, 128usize, 10usize, 100usize);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(6);
+        let centers: Vec<Vec<f32>> = (0..30)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let ce = &centers[i % centers.len()];
+                let v: Vec<f32> = ce.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter().map(|x| x / (norm + 1e-9)).collect()
+            })
+            .collect();
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let index = GpuFlatIndex::build_turborabit(&vecs, ids, 4);
+        let queries: Vec<Vec<f32>> = (0..40).map(|qi| vecs[qi * 13 % n].clone()).collect();
+
+        let recall = |res: &[Vec<SearchResult>]| -> f64 {
+            let mut hits = 0usize;
+            for (qi, q) in queries.iter().enumerate() {
+                let mut exact: Vec<(f32, usize)> = (0..n)
+                    .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
+                    .collect();
+                exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let truth: std::collections::HashSet<usize> = exact.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> =
+                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                hits += truth.intersection(&got).count();
+            }
+            hits as f64 / (queries.len() * k) as f64
+        };
+
+        let plain = recall(&index.search_batch(&queries, k));
+        let reranked = recall(&index.search_batch_reranked(&queries, k, c, &vecs));
+        assert!(
+            reranked >= plain && reranked > 0.95,
+            "rerank should recover recall: plain {plain:.3} -> reranked {reranked:.3}"
+        );
     }
 }
