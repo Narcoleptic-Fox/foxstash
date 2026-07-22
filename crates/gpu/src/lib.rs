@@ -12,6 +12,7 @@
 //! [CubeCL]: https://github.com/tracel-ai/cubecl
 
 use cubecl::prelude::*;
+use foxstash_core::vector::rabitq::RaBitQuantizer;
 use foxstash_core::SearchResult;
 
 type Rt = cubecl::wgpu::WgpuRuntime;
@@ -76,6 +77,41 @@ fn scan_sign1(
             s += query_t[d * bb + q] * sign;
         }
         out[pos] = s;
+    }
+}
+
+/// Coalesced RaBitQ scan (calibrated 1-bit). The sign-dot `s = Σ sign_d · rq[d]` is identical to
+/// [`scan_sign1`], but the query is the **rotated residual** `rq = R·(q−c)` (prepared on the CPU) and the
+/// score folds in the two per-vector estimator scalars: `score = 2·est_factor·s − dtc_sq`. That is a
+/// strictly-decreasing transform of RaBitQ's estimated `‖o−q‖²` (the per-query `‖q−c‖²` term is dropped —
+/// it shifts every score equally and cannot change the top-k), so **larger score = nearer**, matching the
+/// shared top-k. Unlike raw Sign1, RaBitQ's rotation+calibration give an unbiased estimate → usable recall.
+#[cube(launch_unchecked)]
+fn scan_rabitq(
+    rq_t: &Array<f32>,
+    signs_w: &Array<u32>,
+    dtc_sq: &Array<f32>,
+    est_factor: &Array<f32>,
+    out: &mut Array<f32>,
+    #[comptime] n: u32,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos < out.len() {
+        let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
+        let (q, i) = (pos / nn, pos % nn);
+        let nw = nn / 32usize;
+        let wi = i / 32usize;
+        let sh = (i % 32usize) as u32;
+        let mut s = 0.0f32;
+        for d in 0..dd {
+            let word = signs_w[d * nw + wi];
+            let bit = (word >> sh) & 1u32;
+            let sign = 2.0f32 * (bit as f32) - 1.0f32;
+            s += rq_t[d * bb + q] * sign;
+        }
+        out[pos] = 2.0f32 * est_factor[i] * s - dtc_sq[i];
     }
 }
 
@@ -174,6 +210,14 @@ enum Mode {
     /// 1-bit sign of the mean-centred vector, 32 bits/u32; ~8× less code bandwidth. Recall is
     /// distribution-dependent (blind on nomic — needs the residual rerank, 1c).
     Sign1,
+    /// Calibrated 1-bit RaBitQ: same 32 signs/u32 packing as Sign1, plus per-vector `dtc_sq`/`est_factor`
+    /// device arrays and the fitted quantizer (for the per-query rotation). Unbiased estimator ⇒ usable
+    /// recall where raw Sign1 is blind. `foxstash`'s `turborabit4` default is the multi-bit extension.
+    RaBitQ {
+        quant: Box<RaBitQuantizer>,
+        dtc_sq: cubecl::server::Handle,
+        est_factor: cubecl::server::Handle,
+    },
 }
 
 /// A GPU-resident flat index. Build once (uploads packed codes); query with a coalesced scan.
@@ -251,6 +295,52 @@ impl GpuFlatIndex {
         Self { client, corpus_w, mode: Mode::Sign1, ids, n, dim }
     }
 
+    /// Calibrated 1-bit RaBitQ index (the real Phase 1b). Fits a `RaBitQuantizer` (centroid + orthonormal
+    /// rotation), encodes each vector to sign bits packed `[dim][n/32]` like Sign1, and uploads the two
+    /// per-vector estimator scalars (`dtc_sq`, `est_factor`). At query time the rotation is applied on the
+    /// CPU (one O(D²) matvec/query — cheap next to scanning `n`), then the GPU scan is Sign1 + affine.
+    pub fn build_rabitq(vecs: &[Vec<f32>], ids: Vec<String>) -> Self {
+        assert!(!vecs.is_empty(), "empty corpus");
+        let dim = vecs[0].len();
+        let n = vecs.len().div_ceil(32) * 32;
+
+        let quant = RaBitQuantizer::fit(vecs);
+        let nw = n / 32;
+        let mut sw = vec![0u32; dim * nw];
+        // Padded rows (i >= vecs.len()) must NEVER win. Their score is `2·est·s − dtc_sq`; with the naive
+        // zero-fill that is exactly 0, which outranks real vectors whenever real scores go negative (they
+        // do on hostile distributions like nomic, where dtc_sq dominates) — flooding the top-k with rows
+        // `assemble` then discards, cratering recall at any n not a multiple of 32. Sentinel dtc_sq = 3e38
+        // (est stays 0) ⇒ padded score = −3e38, a guaranteed loser. (SQ8/Sign1 dodge this only because
+        // their near-neighbour scores stay strongly positive; here 1-bit on nomic does not.)
+        let mut dtc = vec![3.0e38f32; n];
+        let mut est = vec![0f32; n];
+        for (i, v) in vecs.iter().enumerate() {
+            let code = quant.encode(v);
+            // code.bits are indexed by *dimension* (sign of the rotated residual); transpose to [dim][n/32].
+            for d in 0..dim {
+                if (code.bits[d / 8] >> (d % 8)) & 1 == 1 {
+                    sw[d * nw + i / 32] |= 1u32 << (i % 32) as u32;
+                }
+            }
+            dtc[i] = code.dtc_sq;
+            est[i] = code.est_factor;
+        }
+
+        let client = Rt::client(&Default::default());
+        let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
+        let dtc_sq = client.create(cubecl::bytes::Bytes::from_elems(dtc));
+        let est_factor = client.create(cubecl::bytes::Bytes::from_elems(est));
+        Self {
+            client,
+            corpus_w,
+            mode: Mode::RaBitQ { quant: Box::new(quant), dtc_sq, est_factor },
+            ids,
+            n,
+            dim,
+        }
+    }
+
     /// Scan one query chunk on the GPU (mode-specific), returning the `b*n` distances handle.
     fn scan_chunk(&self, chunk: &[Vec<f32>], b: usize) -> cubecl::server::Handle {
         let (dim, n) = (self.dim, self.n);
@@ -296,6 +386,31 @@ impl GpuFlatIndex {
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
+                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        n as u32,
+                        b as u32,
+                        dim as u32,
+                    );
+                }
+            }
+            Mode::RaBitQ { quant, dtc_sq, est_factor } => {
+                // Rotate each query into RaBitQ space on the CPU (rq = R·(q−c)); transpose rq to [dim][b].
+                for (qi, q) in chunk.iter().enumerate() {
+                    let prep = quant.prepare_query(q);
+                    for (d, &r) in prep.rq().iter().enumerate() {
+                        qt[d * b + qi] = r;
+                    }
+                }
+                let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                unsafe {
+                    scan_rabitq::launch_unchecked(
+                        &self.client,
+                        count,
+                        CubeDim::new_1d(threads),
+                        ArrayArg::from_raw_parts(qh, b * dim),
+                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
+                        ArrayArg::from_raw_parts(dtc_sq.clone(), n),
+                        ArrayArg::from_raw_parts(est_factor.clone(), n),
                         ArrayArg::from_raw_parts(oh.clone(), b * n),
                         n as u32,
                         b as u32,
@@ -496,5 +611,54 @@ mod tests {
         }
         let a = agree as f64 / (nq * k) as f64;
         assert!(a > 0.90, "GPU sign1 != CPU sign-dot ({a:.3}) — kernel bug");
+    }
+
+    /// The GPU RaBitQ scan must rank the corpus the same way the CPU `estimate_dist_sq` does — same
+    /// quantizer (deterministic default seed), same estimator, so agreement is a pure kernel check
+    /// (recall vs f32 is the separate, distribution-dependent property measured in the bench).
+    #[test]
+    fn rabitq_gpu_matches_cpu_estimate() {
+        // n = 2000 pads to 2016 (16 padded rows), and vectors are **unit-norm** like real embeddings, so
+        // real RaBitQ scores can go negative — the exact condition under which a naive score-0 padding
+        // sentinel would flood the top-k. The `got.len() == k` assertion below is the padding-leak guard.
+        let (n, dim, k) = (2000usize, 256usize, 10usize);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+        let centers: Vec<Vec<f32>> = (0..20)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let c = &centers[i % centers.len()];
+                let v: Vec<f32> = c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter().map(|x| x / (norm + 1e-9)).collect()
+            })
+            .collect();
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let index = GpuFlatIndex::build_rabitq(&vecs, ids);
+
+        // CPU reference: the same quantizer (fit is deterministic), rank by estimated dsq (smallest first).
+        let quant = RaBitQuantizer::fit(&vecs);
+        let codes: Vec<_> = vecs.iter().map(|v| quant.encode(v)).collect();
+
+        let (nq, mut agree) = (30usize, 0usize);
+        for qi in 0..nq {
+            let q = &vecs[qi * 7 % n];
+            let prep = quant.prepare_query(q);
+            let mut cpu: Vec<(f32, usize)> = codes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (quant.estimate_dist_sq(&prep, c), i))
+                .collect();
+            cpu.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+            let res = index.search(q, k);
+            assert_eq!(res.len(), k, "RaBitQ returned {} < k — padded rows leaked into top-k", res.len());
+            let got: std::collections::HashSet<usize> =
+                res.into_iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+            agree += truth.intersection(&got).count();
+        }
+        let a = agree as f64 / (nq * k) as f64;
+        assert!(a > 0.95, "GPU RaBitQ != CPU estimator ({a:.3}) — kernel bug");
     }
 }
