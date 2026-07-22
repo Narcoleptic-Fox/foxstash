@@ -46,6 +46,47 @@ fn scan_sq8(
     }
 }
 
+
+/// On-device top-k: one thread per query reads its `n` precomputed distances (already on the GPU from
+/// the scan) and keeps the `k` best in its own slice of the output buffers — so only `b*k` comes back,
+/// not the `b*n` distance matrix (the Phase 0 download bottleneck). Serial per query, but the scan did
+/// the heavy `b*n`-way parallel work; a full parallel reduction is a later optimisation.
+#[cube(launch_unchecked)]
+fn topk_select(
+    dists: &Array<f32>,
+    out_score: &mut Array<f32>,
+    out_idx: &mut Array<u32>,
+    #[comptime] n: u32,
+    #[comptime] b: u32,
+    #[comptime] k: u32,
+) {
+    let q = ABSOLUTE_POS;
+    if q < b as usize {
+        let (nn, kk) = (n as usize, k as usize);
+        let base = q * kk;
+        for j in 0..kk {
+            out_score[base + j] = -3.0e38f32;
+            out_idx[base + j] = 0u32;
+        }
+        for i in 0..nn {
+            let d = dists[q * nn + i];
+            // find the current worst kept slot
+            let mut minj = 0usize;
+            let mut minv = out_score[base];
+            for j in 1..kk {
+                if out_score[base + j] < minv {
+                    minv = out_score[base + j];
+                    minj = j;
+                }
+            }
+            if d > minv {
+                out_score[base + minj] = d;
+                out_idx[base + minj] = i as u32;
+            }
+        }
+    }
+}
+
 /// A GPU-resident SQ8 flat index. Build once (uploads packed codes); query with a coalesced scan.
 pub struct GpuFlatIndex {
     client: Client,
@@ -132,30 +173,51 @@ impl GpuFlatIndex {
                     dim as u32,
                 );
             }
-            let bytes = self.client.read_one(oh).unwrap();
-            let dmat: &[f32] = bytemuck::cast_slice(&bytes);
+            // on-device top-k: reduce the b*n distances (still on the GPU) to b*k
+            let os = self.client.empty(b * k * core::mem::size_of::<f32>());
+            let oi = self.client.empty(b * k * core::mem::size_of::<u32>());
+            let bt = b as u32;
+            unsafe {
+                topk_select::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(bt.div_ceil(64), 1, 1),
+                    CubeDim::new_1d(64),
+                    ArrayArg::from_raw_parts(oh, b * n),
+                    ArrayArg::from_raw_parts(os.clone(), b * k),
+                    ArrayArg::from_raw_parts(oi.clone(), b * k),
+                    n as u32,
+                    b as u32,
+                    k as u32,
+                );
+            }
+            let sb = self.client.read_one(os).unwrap();
+            let ib = self.client.read_one(oi).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
             for qi in 0..b {
-                out_all.push(self.top_k(&dmat[qi * n..(qi + 1) * n], k));
+                out_all.push(self.assemble(&scores[qi * k..(qi + 1) * k], &idxs[qi * k..(qi + 1) * k]));
             }
         }
         out_all
     }
 
-    fn top_k(&self, sims: &[f32], k: usize) -> Vec<SearchResult> {
+    /// Turn the GPU's unsorted top-k (scores + row indices) into sorted `SearchResult`s, dropping any
+    /// padded row (index >= real count) that a `k > n` query could surface.
+    fn assemble(&self, scores: &[f32], idxs: &[u32]) -> Vec<SearchResult> {
         let n_real = self.ids.len();
-        let mut idx: Vec<usize> = (0..n_real).collect(); // padded rows excluded (never real ids)
-        let kk = k.min(n_real);
-        if kk == 0 {
-            return Vec::new();
-        }
-        idx.select_nth_unstable_by(kk - 1, |&a, &b| sims[b].total_cmp(&sims[a]));
-        idx.truncate(kk);
-        idx.sort_unstable_by(|&a, &b| sims[b].total_cmp(&sims[a]));
-        idx.into_iter()
-            .map(|i| SearchResult {
+        let mut pairs: Vec<(f32, usize)> = scores
+            .iter()
+            .zip(idxs)
+            .map(|(&s, &i)| (s, i as usize))
+            .filter(|&(_, i)| i < n_real)
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        pairs
+            .into_iter()
+            .map(|(score, i)| SearchResult {
                 id: self.ids[i].clone(),
                 content: String::new(),
-                score: sims[i],
+                score,
                 metadata: None,
             })
             .collect()
