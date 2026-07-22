@@ -6,6 +6,7 @@ members = [
     "crates/native",
     "crates/python",
     "crates/benches",
+    "crates/gpu",
 ]
 resolver = "2"
 
