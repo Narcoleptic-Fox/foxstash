@@ -194,12 +194,34 @@ fn main() {
         (t.elapsed().as_secs_f64(), all)
     };
 
+    // CEILING: the SQ8 score depends only on the neighbour (not the path), so precompute every
+    // neighbour distance UNTIMED, then time the walk doing a near-free `d[nb]` array lookup. That
+    // isolates pure heap+nav overhead — and `total_scatter / total_precomp` is the HARD CAP on any
+    // distance-kernel optimization (FastScan included): it never touches the heap/nav half.
+    let run_precomp = || -> (f64, Vec<Vec<usize>>) {
+        let mut all = Vec::with_capacity(nq);
+        let mut secs = 0.0f64;
+        let mut d = vec![0f32; n];
+        for q in &queries {
+            for nb in 0..n {
+                d[nb] = sq8_asymmetric_dot_simd(q, &codes[nb * dim..nb * dim + dim], &lo, &scale);
+            }
+            let t = Instant::now();
+            let res = walk(&index, start, ef, k, n, |_c, _i, nb| d[nb]);
+            secs += t.elapsed().as_secs_f64();
+            all.push(res);
+        }
+        (secs, all)
+    };
+
     // warm
     black_box(run(true));
     let (t_scatter, r_scatter) = run(true);
     let (t_contig, r_contig) = run(false);
+    let (t_ceil, r_ceil) = run_precomp();
 
     assert_eq!(r_scatter, r_contig, "walks diverged — not a matched-work comparison");
+    assert_eq!(r_scatter, r_ceil, "precomp walk diverged — ceiling not comparable");
     let qps = |secs: f64| nq as f64 / secs;
     println!("\nresults identical across both walks ✓  (matched work, matched recall)\n");
     println!("{:>9} {:>10} {:>12}", "layout", "QPS", "vs SCATTER");
@@ -209,6 +231,20 @@ fn main() {
         "CONTIG",
         qps(t_contig),
         t_scatter / t_contig
+    );
+    println!(
+        "{:>9} {:>10.0} {:>12.2}x  <- CEILING (distance→0; pure heap/nav)",
+        "PRECOMP",
+        qps(t_ceil),
+        t_scatter / t_ceil
+    );
+    let dist_frac = 1.0 - t_ceil / t_scatter;
+    println!(
+        "\ndistance step = {:.0}% of the query; heap/nav = {:.0}%.  No distance kernel (FastScan or\n\
+         otherwise) can beat the {:.2}x ceiling — that is the cap Phase 1 would be chasing.",
+        dist_frac * 100.0,
+        (1.0 - dist_frac) * 100.0,
+        t_scatter / t_ceil
     );
     println!(
         "\nCONTIG buffer: {contig_gb:.2} GB vs codes {codes_gb:.2} GB  (SQ8 768 B/code, m0={})",
