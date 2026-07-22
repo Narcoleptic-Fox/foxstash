@@ -19,11 +19,13 @@ use foxstash_core::SearchResult;
 type Rt = cubecl::wgpu::WgpuRuntime;
 type Client = ComputeClient<Rt>;
 
-/// Coalesced SQ8 scan. `corpus_w`: `[dim][n/4]` u32, 4 codes per word along `i` (so adjacent threads
-/// read the same word). `query_t`: `[dim][b]` **pre-scaled** (`q[d]·scale[d]`) — the per-query `Σ q·min`
-/// constant is dropped because it shifts every score equally and cannot change the top-k ranking.
+/// GEMM-tiled SQ8 scan: **one thread per candidate `i`** (grid = `n`, not `b·n`), looping over all `b`
+/// queries so each corpus code word is read from DRAM **once** and reused across the whole query batch. A
+/// naive `b·n`-thread scan re-reads the corpus `b` times — the profiled batch wall (92% of the pipeline, ~158
+/// GB/s ≈ the RX 6600's bandwidth ceiling). Loop order `for d { c = read; for q { acc[q] += q·c } }` gives
+/// the reuse; `b` is comptime so the `q` loops `#[unroll]` and the `b` accumulators stay in registers.
 #[cube(launch_unchecked)]
-fn scan_sq8(
+fn scan_sq8_tiled(
     query_t: &Array<f32>,
     corpus_w: &Array<u32>,
     out: &mut Array<f32>,
@@ -31,31 +33,34 @@ fn scan_sq8(
     #[comptime] b: u32,
     #[comptime] dim: u32,
 ) {
-    let pos = ABSOLUTE_POS;
-    if pos < out.len() {
+    let i = ABSOLUTE_POS; // one thread per candidate
+    if i < n as usize {
         let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
-        let (q, i) = (pos / nn, pos % nn);
         let nw = nn / 4usize;
         let wi = i / 4usize;
         let sh = ((i % 4usize) as u32) * 8u32;
-        let mut s = 0.0f32;
-        for d in 0..dd {
-            let word = corpus_w[d * nw + wi];
-            let c = (word >> sh) & 255u32;
-            s += query_t[d * bb + q] * c as f32;
+        let mut acc = Array::<f32>::new(bb);
+        #[unroll]
+        for q in 0..bb {
+            acc[q] = 0.0f32;
         }
-        out[pos] = s;
+        for d in 0..dd {
+            let c = ((corpus_w[d * nw + wi] >> sh) & 255u32) as f32;
+            #[unroll]
+            for q in 0..bb {
+                acc[q] += query_t[d * bb + q] * c;
+            }
+        }
+        #[unroll]
+        for q in 0..bb {
+            out[q * nn + i] = acc[q];
+        }
     }
 }
 
-
-/// Coalesced 1-bit sign scan (Phase 1b). `signs_w`: `[dim][n/32]` u32, 32 sign bits per word along `i`
-/// (so adjacent threads share a word). `query_t`: `[dim][b]` raw. Distance ≈ `⟨q, sign(v−μ)⟩` with
-/// `sign ∈ {−1,+1}` = `2·bit − 1`. Reads ~8× fewer code bytes than SQ8 (1 bit/dim vs 8) — the bandwidth
-/// win. Recall is distribution-dependent: on hostile data (nomic) 1-bit is blind and needs the residual
-/// rerank (1c); on friendly data it holds. This is the packed-scan lever; a LUT is the ALU follow-up.
+/// Tiled Sign1 scan — [`scan_sq8_tiled`]'s one-thread-per-candidate corpus reuse, applied to the sign-dot.
 #[cube(launch_unchecked)]
-fn scan_sign1(
+fn scan_sign1_tiled(
     query_t: &Array<f32>,
     signs_w: &Array<u32>,
     out: &mut Array<f32>,
@@ -63,32 +68,35 @@ fn scan_sign1(
     #[comptime] b: u32,
     #[comptime] dim: u32,
 ) {
-    let pos = ABSOLUTE_POS;
-    if pos < out.len() {
+    let i = ABSOLUTE_POS;
+    if i < n as usize {
         let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
-        let (q, i) = (pos / nn, pos % nn);
         let nw = nn / 32usize;
         let wi = i / 32usize;
         let sh = (i % 32usize) as u32;
-        let mut s = 0.0f32;
-        for d in 0..dd {
-            let word = signs_w[d * nw + wi];
-            let bit = (word >> sh) & 1u32;
-            let sign = 2.0f32 * (bit as f32) - 1.0f32;
-            s += query_t[d * bb + q] * sign;
+        let mut acc = Array::<f32>::new(bb);
+        #[unroll]
+        for q in 0..bb {
+            acc[q] = 0.0f32;
         }
-        out[pos] = s;
+        for d in 0..dd {
+            let sign = 2.0f32 * (((signs_w[d * nw + wi] >> sh) & 1u32) as f32) - 1.0f32;
+            #[unroll]
+            for q in 0..bb {
+                acc[q] += query_t[d * bb + q] * sign;
+            }
+        }
+        #[unroll]
+        for q in 0..bb {
+            out[q * nn + i] = acc[q];
+        }
     }
 }
 
-/// Coalesced RaBitQ scan (calibrated 1-bit). The sign-dot `s = Σ sign_d · rq[d]` is identical to
-/// [`scan_sign1`], but the query is the **rotated residual** `rq = R·(q−c)` (prepared on the CPU) and the
-/// score folds in the two per-vector estimator scalars: `score = 2·est_factor·s − dtc_sq`. That is a
-/// strictly-decreasing transform of RaBitQ's estimated `‖o−q‖²` (the per-query `‖q−c‖²` term is dropped —
-/// it shifts every score equally and cannot change the top-k), so **larger score = nearer**, matching the
-/// shared top-k. Unlike raw Sign1, RaBitQ's rotation+calibration give an unbiased estimate → usable recall.
+/// Tiled RaBitQ scan — corpus reuse across the batch, then the per-candidate affine combine (scalars read
+/// once): `score = 2·est_factor·s − dtc_sq`.
 #[cube(launch_unchecked)]
-fn scan_rabitq(
+fn scan_rabitq_tiled(
     rq_t: &Array<f32>,
     signs_w: &Array<u32>,
     dtc_sq: &Array<f32>,
@@ -98,33 +106,37 @@ fn scan_rabitq(
     #[comptime] b: u32,
     #[comptime] dim: u32,
 ) {
-    let pos = ABSOLUTE_POS;
-    if pos < out.len() {
+    let i = ABSOLUTE_POS;
+    if i < n as usize {
         let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
-        let (q, i) = (pos / nn, pos % nn);
         let nw = nn / 32usize;
         let wi = i / 32usize;
         let sh = (i % 32usize) as u32;
-        let mut s = 0.0f32;
-        for d in 0..dd {
-            let word = signs_w[d * nw + wi];
-            let bit = (word >> sh) & 1u32;
-            let sign = 2.0f32 * (bit as f32) - 1.0f32;
-            s += rq_t[d * bb + q] * sign;
+        let mut acc = Array::<f32>::new(bb);
+        #[unroll]
+        for q in 0..bb {
+            acc[q] = 0.0f32;
         }
-        out[pos] = 2.0f32 * est_factor[i] * s - dtc_sq[i];
+        for d in 0..dd {
+            let sign = 2.0f32 * (((signs_w[d * nw + wi] >> sh) & 1u32) as f32) - 1.0f32;
+            #[unroll]
+            for q in 0..bb {
+                acc[q] += rq_t[d * bb + q] * sign;
+            }
+        }
+        let ef = est_factor[i];
+        let dt = dtc_sq[i];
+        #[unroll]
+        for q in 0..bb {
+            out[q * nn + i] = 2.0f32 * ef * acc[q] - dt;
+        }
     }
 }
 
-/// Coalesced TurboRabit scan (multi-bit, `foxstash`'s `turborabit4` default). `B`-bit codes are `u8`
-/// values `< 2^B` packed `cpw` per `u32` (`bpc` bits each): **nibble-packing** (`cpw=8, bpc=4`) halves the
-/// code bandwidth for `B ≤ 4` — the lever that lets 4-bit beat SQ8's 8-bit; `B ∈ 5..=8` byte-packs like
-/// SQ8 (`cpw=4, bpc=8`). `ip = Σ code_d · rq[d]` with the rotated query `rq = R·(q−c)`; the estimated
-/// `‖x−q‖² = dtc_sq + ‖q−c‖² + f_rescale·(ip + cb_sum)`. Rank by the negated distance (drop the per-query
-/// `‖q−c‖²`): `score = −(dtc_sq + f_rescale·(ip + cb_sum))`, larger = nearer. `cb_sum` (`c_B·Σrq`) is
-/// per-query — passed as a `[b]` array — because it multiplies the per-vector `f_rescale`.
+/// Tiled TurboRabit scan — corpus reuse across the batch, then the per-candidate affine combine:
+/// `score = −(dtc_sq + f_rescale·(ip + cb_sum))`.
 #[cube(launch_unchecked)]
-fn scan_turborabit(
+fn scan_turborabit_tiled(
     rq_t: &Array<f32>,
     codes_w: &Array<u32>,
     dtc_sq: &Array<f32>,
@@ -138,20 +150,30 @@ fn scan_turborabit(
     #[comptime] bpc: u32,
     #[comptime] mask: u32,
 ) {
-    let pos = ABSOLUTE_POS;
-    if pos < out.len() {
+    let i = ABSOLUTE_POS;
+    if i < n as usize {
         let (nn, bb, dd, cw) = (n as usize, b as usize, dim as usize, cpw as usize);
-        let (q, i) = (pos / nn, pos % nn);
         let nw = nn / cw;
         let wi = i / cw;
         let sh = ((i % cw) as u32) * bpc;
-        let mut ip = 0.0f32;
-        for d in 0..dd {
-            let word = codes_w[d * nw + wi];
-            let c = (word >> sh) & mask;
-            ip += (c as f32) * rq_t[d * bb + q];
+        let mut acc = Array::<f32>::new(bb);
+        #[unroll]
+        for q in 0..bb {
+            acc[q] = 0.0f32;
         }
-        out[pos] = -(dtc_sq[i] + f_rescale[i] * (ip + cb_sum[q]));
+        for d in 0..dd {
+            let c = ((codes_w[d * nw + wi] >> sh) & mask) as f32;
+            #[unroll]
+            for q in 0..bb {
+                acc[q] += rq_t[d * bb + q] * c;
+            }
+        }
+        let fr = f_rescale[i];
+        let dt = dtc_sq[i];
+        #[unroll]
+        for q in 0..bb {
+            out[q * nn + i] = -(dt + fr * (acc[q] + cb_sum[q]));
+        }
     }
 }
 
@@ -447,9 +469,8 @@ impl GpuFlatIndex {
     fn scan_chunk(&self, chunk: &[Vec<f32>], b: usize) -> cubecl::server::Handle {
         let (dim, n) = (self.dim, self.n);
         let oh = self.client.empty(b * n * core::mem::size_of::<f32>());
-        let total = (b * n) as u32;
         let threads = 256u32;
-        let count = CubeCount::Static(total.div_ceil(threads), 1, 1);
+        // All modes use the tiled scan (grid = n, one thread per candidate); tiled_count is set per arm.
         // transpose the query chunk to [dim][b] (pre-scaled for SQ8, raw for Sign1)
         let mut qt = vec![0f32; dim * b];
         match &self.mode {
@@ -460,10 +481,12 @@ impl GpuFlatIndex {
                     }
                 }
                 let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                // Tiled scan: one thread per candidate (grid = n), corpus read once, reused across b queries.
+                let tiled_count = CubeCount::Static((n as u32).div_ceil(threads), 1, 1);
                 unsafe {
-                    scan_sq8::launch_unchecked(
+                    scan_sq8_tiled::launch_unchecked(
                         &self.client,
-                        count,
+                        tiled_count,
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
@@ -481,10 +504,11 @@ impl GpuFlatIndex {
                     }
                 }
                 let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                let tiled_count = CubeCount::Static((n as u32).div_ceil(threads), 1, 1);
                 unsafe {
-                    scan_sign1::launch_unchecked(
+                    scan_sign1_tiled::launch_unchecked(
                         &self.client,
-                        count,
+                        tiled_count,
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
@@ -504,10 +528,11 @@ impl GpuFlatIndex {
                     }
                 }
                 let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                let tiled_count = CubeCount::Static((n as u32).div_ceil(threads), 1, 1);
                 unsafe {
-                    scan_rabitq::launch_unchecked(
+                    scan_rabitq_tiled::launch_unchecked(
                         &self.client,
-                        count,
+                        tiled_count,
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
@@ -535,10 +560,11 @@ impl GpuFlatIndex {
                 let mask = (1u32 << bpc) - 1;
                 let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
                 let cbh = self.client.create(cubecl::bytes::Bytes::from_elems(cbs));
+                let tiled_count = CubeCount::Static((n as u32).div_ceil(threads), 1, 1);
                 unsafe {
-                    scan_turborabit::launch_unchecked(
+                    scan_turborabit_tiled::launch_unchecked(
                         &self.client,
-                        count,
+                        tiled_count,
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
                         ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / cw)),
@@ -564,6 +590,71 @@ impl GpuFlatIndex {
         self.search_batch(std::slice::from_ref(&query.to_vec()), k)
             .pop()
             .unwrap_or_default()
+    }
+
+    /// Instrumentation: time the pipeline stages (scan / +top-k / +readback) with GPU syncs between them,
+    /// so we know which stage is the wall before optimising it. Returns `(scan_s, topk_s, readback_s)`
+    /// summed over `reps` runs of the first `b`-query chunk. `#[doc(hidden)]` — a measuring tool, not API.
+    #[doc(hidden)]
+    pub fn profile_pipeline(&self, queries: &[Vec<f32>], k: usize, reps: usize) -> (f64, f64, f64) {
+        use std::time::Instant;
+        let n = self.n;
+        let b = queries.len().min(64);
+        let chunk = &queries[..b];
+        let tw = TOPK_WORKERS as usize;
+        let g = MERGE_GROUPS as usize;
+        let sync = || cubecl::future::block_on(self.client.sync()).unwrap();
+        let (mut t_scan, mut t_topk, mut t_read) = (0.0, 0.0, 0.0);
+        for _ in 0..reps {
+            // stage 1: scan only
+            let t = Instant::now();
+            let oh = self.scan_chunk(chunk, b);
+            sync();
+            t_scan += t.elapsed().as_secs_f64();
+            // stage 2: top-k (partial + merge tree) over the materialized distances
+            let t = Instant::now();
+            let ps = self.client.empty(b * tw * k * 4);
+            let pi = self.client.empty(b * tw * k * 4);
+            let ps2 = self.client.empty(b * g * k * 4);
+            let pi2 = self.client.empty(b * g * k * 4);
+            let os = self.client.empty(b * k * 4);
+            let oi = self.client.empty(b * k * 4);
+            let th = 256u32;
+            unsafe {
+                topk_partial::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b as u32) * TOPK_WORKERS).div_ceil(th), 1, 1),
+                    CubeDim::new_1d(th),
+                    ArrayArg::from_raw_parts(oh, b * n),
+                    ArrayArg::from_raw_parts(ps.clone(), b * tw * k),
+                    ArrayArg::from_raw_parts(pi.clone(), b * tw * k),
+                    n as u32, b as u32, TOPK_WORKERS, k as u32,
+                );
+                topk_reduce::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b as u32) * MERGE_GROUPS).div_ceil(th), 1, 1),
+                    CubeDim::new_1d(th),
+                    ArrayArg::from_raw_parts(ps, b * tw * k), ArrayArg::from_raw_parts(pi, b * tw * k),
+                    ArrayArg::from_raw_parts(ps2.clone(), b * g * k), ArrayArg::from_raw_parts(pi2.clone(), b * g * k),
+                    b as u32, TOPK_WORKERS, MERGE_GROUPS, k as u32,
+                );
+                topk_reduce::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static((b as u32).div_ceil(64), 1, 1), CubeDim::new_1d(64),
+                    ArrayArg::from_raw_parts(ps2, b * g * k), ArrayArg::from_raw_parts(pi2, b * g * k),
+                    ArrayArg::from_raw_parts(os.clone(), b * k), ArrayArg::from_raw_parts(oi.clone(), b * k),
+                    b as u32, MERGE_GROUPS, 1u32, k as u32,
+                );
+            }
+            sync();
+            t_topk += t.elapsed().as_secs_f64();
+            // stage 3: host readback
+            let t = Instant::now();
+            let _sb = self.client.read_one(os);
+            let _ib = self.client.read_one(oi);
+            t_read += t.elapsed().as_secs_f64();
+        }
+        (t_scan, t_topk, t_read)
     }
 
     /// Nearest `k` for many queries. Scans on the GPU; selects top-`k` per query.
