@@ -205,39 +205,51 @@ fn topk_partial(
     }
 }
 
+/// Number of intermediate groups in the parallel merge tree (256 partials → `G` → 1).
+const MERGE_GROUPS: u32 = 16;
+
+/// Generalized parallel merge: reduce `p` per-query top-k lists to `g` (each of the `b*g` workers merges a
+/// disjoint span of `p/g` input lists — requires `p % g == 0`). Two calls form a reduction tree:
+/// `T → G` (b·G-way parallel) then `G → 1`. This replaces the old single-pass merge, which ran on just `b`
+/// threads serially over all `T·k` candidates — the narrow wall that made higher `T` unaffordable and
+/// capped end-to-end QPS once the scan got cheap. The disjoint-span cover keeps the merge provably exact
+/// (a global top-k item is best in its own partial, whose span some worker owns).
 #[cube(launch_unchecked)]
-fn topk_merge(
+fn topk_reduce(
     ps: &Array<f32>,
     pi: &Array<u32>,
-    out_score: &mut Array<f32>,
-    out_idx: &mut Array<u32>,
+    os: &mut Array<f32>,
+    oi: &mut Array<u32>,
     #[comptime] b: u32,
-    #[comptime] t: u32,
+    #[comptime] p: u32,
+    #[comptime] g: u32,
     #[comptime] k: u32,
 ) {
-    let q = ABSOLUTE_POS; // 0..b
-    if q < b as usize {
-        let (tt, kk) = (t as usize, k as usize);
-        let obase = q * kk;
+    let pos = ABSOLUTE_POS; // 0..b*g
+    if pos < (b * g) as usize {
+        let (pp, gg, kk) = (p as usize, g as usize, k as usize);
+        let grp = pos % gg;
+        let per = pp / gg; // input lists this worker merges
+        let obase = pos * kk;
         for j in 0..kk {
-            out_score[obase + j] = -3.0e38f32;
-            out_idx[obase + j] = 0u32;
+            os[obase + j] = -3.0e38f32;
+            oi[obase + j] = 0u32;
         }
-        let m = tt * kk;
-        let pbase = q * m;
-        for c in 0..m {
-            let d = ps[pbase + c];
+        let sbase = (pos / gg) * pp * kk + grp * per * kk; // query block + this worker's span
+        let cnt = per * kk;
+        for c in 0..cnt {
+            let d = ps[sbase + c];
             let mut minj = 0usize;
-            let mut minv = out_score[obase];
+            let mut minv = os[obase];
             for j in 1..kk {
-                if out_score[obase + j] < minv {
-                    minv = out_score[obase + j];
+                if os[obase + j] < minv {
+                    minv = os[obase + j];
                     minj = j;
                 }
             }
             if d > minv {
-                out_score[obase + minj] = d;
-                out_idx[obase + minj] = pi[pbase + c];
+                os[obase + minj] = d;
+                oi[obase + minj] = pi[sbase + c];
             }
         }
     }
@@ -562,10 +574,14 @@ impl GpuFlatIndex {
         for chunk in queries.chunks(batch) {
             let b = chunk.len();
             let oh = self.scan_chunk(chunk, b);
-            // on-device top-k (parallel): b*T-way partial reduction over disjoint chunks, then merge.
+            // on-device top-k: b*T disjoint partials, then a parallel merge tree (T→G→1) instead of a
+            // single b-thread serial merge over all T*k partials.
             let tw = TOPK_WORKERS as usize;
+            let g = MERGE_GROUPS as usize;
             let ps = self.client.empty(b * tw * k * core::mem::size_of::<f32>());
             let pi = self.client.empty(b * tw * k * core::mem::size_of::<u32>());
+            let ps2 = self.client.empty(b * g * k * core::mem::size_of::<f32>());
+            let pi2 = self.client.empty(b * g * k * core::mem::size_of::<u32>());
             let os = self.client.empty(b * k * core::mem::size_of::<f32>());
             let oi = self.client.empty(b * k * core::mem::size_of::<u32>());
             let threads2 = 256u32;
@@ -583,16 +599,32 @@ impl GpuFlatIndex {
                     TOPK_WORKERS,
                     k as u32,
                 );
-                topk_merge::launch_unchecked(
+                // stage 2: T -> G (b*G workers, each merges T/G partials)
+                topk_reduce::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b as u32) * MERGE_GROUPS).div_ceil(threads2), 1, 1),
+                    CubeDim::new_1d(threads2),
+                    ArrayArg::from_raw_parts(ps, b * tw * k),
+                    ArrayArg::from_raw_parts(pi, b * tw * k),
+                    ArrayArg::from_raw_parts(ps2.clone(), b * g * k),
+                    ArrayArg::from_raw_parts(pi2.clone(), b * g * k),
+                    b as u32,
+                    TOPK_WORKERS,
+                    MERGE_GROUPS,
+                    k as u32,
+                );
+                // stage 3: G -> 1 (b workers)
+                topk_reduce::launch_unchecked(
                     &self.client,
                     CubeCount::Static((b as u32).div_ceil(64), 1, 1),
                     CubeDim::new_1d(64),
-                    ArrayArg::from_raw_parts(ps, b * tw * k),
-                    ArrayArg::from_raw_parts(pi, b * tw * k),
+                    ArrayArg::from_raw_parts(ps2, b * g * k),
+                    ArrayArg::from_raw_parts(pi2, b * g * k),
                     ArrayArg::from_raw_parts(os.clone(), b * k),
                     ArrayArg::from_raw_parts(oi.clone(), b * k),
                     b as u32,
-                    TOPK_WORKERS,
+                    MERGE_GROUPS,
+                    1u32,
                     k as u32,
                 );
             }
