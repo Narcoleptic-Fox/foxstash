@@ -58,6 +58,19 @@ fn main() {
         println!("{name:>8} {pr:>9.4} {rr:>9.4} {pq:>9.0} {rq:>9.0}");
     }
 
+    // GPU f32 rerank (uncaps the CPU-rerank ceiling; SQ8 has no rotation so it should approach its scan QPS).
+    println!("--- GPU f32 rerank (on-device dot) ---");
+    for (name, bits) in [("SQ8g", 8usize), ("TR4g", 4usize)] {
+        let idx = if bits == 8 {
+            GpuFlatIndex::build(&vecs, ids.clone()).with_gpu_rerank(&vecs)
+        } else {
+            GpuFlatIndex::build_turborabit(&vecs, ids.clone(), 4).with_gpu_rerank(&vecs)
+        };
+        let rr = recall(&idx.search_batch_reranked_gpu(&qs, k, c));
+        let rq = qps(&|| idx.search_batch_reranked_gpu(&qs, k, c));
+        println!("{name:>8} {:>9} {rr:>9.4} {:>9} {rq:>9.0}   (GPU f32 rerank)", "-", "-");
+    }
+
     // Warren: 4-bit scan + 8+8 residual rerank, NO f32. CPU-rerank vs GPU-gather-rerank (same result).
     let warren = WarrenRerankIndex::build(&vecs, ids.clone(), 4);
     let wr = recall(&warren.search_batch(&qs, k, c));

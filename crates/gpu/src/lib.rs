@@ -177,6 +177,40 @@ fn scan_turborabit_tiled(
     }
 }
 
+/// GPU exact f32 rerank: one thread per (query, candidate) computes the exact dot with the candidate's
+/// full-precision vector (row-major `[n][dim]`), moving the `O(C·dim)` rerank off the CPU. Mode-agnostic —
+/// the query is used directly, **no rotation** — so it fully uncaps SQ8 (which needs none). OOB/padded
+/// candidates score −inf.
+#[cube(launch_unchecked)]
+fn rerank_f32_dot(
+    query: &Array<f32>,
+    cand_idx: &Array<u32>,
+    corpus: &Array<f32>,
+    out: &mut Array<f32>,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+    #[comptime] cc: u32,
+    #[comptime] n_real: u32,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos < (b * cc) as usize {
+        let (dd, ccu) = (dim as usize, cc as usize);
+        let q = pos / ccu;
+        let cand = cand_idx[pos] as usize;
+        if cand < n_real as usize {
+            let row = cand * dd;
+            let qb = q * dd;
+            let mut acc = 0.0f32;
+            for d in 0..dd {
+                acc += query[qb + d] * corpus[row + d];
+            }
+            out[pos] = acc;
+        } else {
+            out[pos] = -3.0e38f32;
+        }
+    }
+}
+
 /// GPU Warren residual rerank: **one thread per (query, candidate)** recomputes the residual-refined dot on
 /// device, moving the `O(C·dim)` rerank off the CPU (which capped the two-stage at ~1000 QPS). It gathers
 /// the candidate's 4-bit scan code (nibble) + 8+8 residual (byte) and evaluates
@@ -362,6 +396,9 @@ pub struct GpuFlatIndex {
     ids: Vec<String>,
     n: usize,
     dim: usize,
+    /// Optional GPU-resident f32 corpus (row-major `[n][dim]`) for the on-device exact rerank
+    /// ([`Self::search_batch_reranked_gpu`]); set by [`Self::with_gpu_rerank`]. `None` until requested.
+    rerank_f32: Option<cubecl::server::Handle>,
 }
 
 impl GpuFlatIndex {
@@ -393,7 +430,7 @@ impl GpuFlatIndex {
 
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
-        Self { client, corpus_w, mode: Mode::Sq8 { scale }, ids, n, dim }
+        Self { client, corpus_w, mode: Mode::Sq8 { scale }, ids, n, dim, rerank_f32: None }
     }
 
     /// 1-bit sign index (Phase 1b): bit = `v[d] >= mean[d]`, 32 bits/`u32` transposed to `[dim][n/32]`.
@@ -426,7 +463,7 @@ impl GpuFlatIndex {
 
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
-        Self { client, corpus_w, mode: Mode::Sign1, ids, n, dim }
+        Self { client, corpus_w, mode: Mode::Sign1, ids, n, dim, rerank_f32: None }
     }
 
     /// Calibrated 1-bit RaBitQ index (the real Phase 1b). Fits a `RaBitQuantizer` (centroid + orthonormal
@@ -472,6 +509,7 @@ impl GpuFlatIndex {
             ids,
             n,
             dim,
+            rerank_f32: None,
         }
     }
 
@@ -513,6 +551,7 @@ impl GpuFlatIndex {
             ids,
             n,
             dim,
+            rerank_f32: None,
         }
     }
 
@@ -839,6 +878,83 @@ impl GpuFlatIndex {
                 metadata: None,
             })
             .collect()
+    }
+
+    /// Retain the full-precision corpus on the GPU (row-major `[n][dim]`, padded rows zero) so
+    /// [`Self::search_batch_reranked_gpu`] can rerank on-device. `vecs` must be the corpus the index was
+    /// built from. Costs ~`n·dim·4` bytes of VRAM — the price of an exact rerank that isn't CPU-bound.
+    pub fn with_gpu_rerank(mut self, vecs: &[Vec<f32>]) -> Self {
+        let (dim, n) = (self.dim, self.n);
+        let mut f = vec![0f32; n * dim];
+        for (i, v) in vecs.iter().enumerate() {
+            f[i * dim..i * dim + dim].copy_from_slice(v);
+        }
+        self.rerank_f32 = Some(self.client.create(cubecl::bytes::Bytes::from_elems(f)));
+        self
+    }
+
+    /// Two-stage search with the exact f32 rerank **on the GPU**: coarse scan → top-`rerank_c` → GPU
+    /// dot-rerank → cheap CPU top-`k`. Requires [`Self::with_gpu_rerank`]. Same result as
+    /// [`Self::search_batch_reranked`] (CPU) but the `O(C·dim)` rerank runs in parallel — this is what
+    /// uncaps the CPU-rerank ceiling, fully for SQ8 (no query rotation).
+    pub fn search_batch_reranked_gpu(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+        let corpus = self.rerank_f32.as_ref().expect("call with_gpu_rerank() first");
+        let (dim, n) = (self.dim, self.n);
+        let n_real = self.ids.len();
+        let mut out_all = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for chunk in queries.chunks(batch) {
+            let b = chunk.len();
+            let oh = self.scan_chunk(chunk, b);
+            let (_os, oi) = self.topk_pipeline(oh, b, rerank_c);
+            let mut qf = vec![0f32; b * dim];
+            for (qi, q) in chunk.iter().enumerate() {
+                qf[qi * dim..qi * dim + dim].copy_from_slice(q);
+            }
+            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qf));
+            let outh = self.client.empty(b * rerank_c * core::mem::size_of::<f32>());
+            let threads = 256u32;
+            let total = (b * rerank_c) as u32;
+            unsafe {
+                rerank_f32_dot::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(total.div_ceil(threads), 1, 1),
+                    CubeDim::new_1d(threads),
+                    ArrayArg::from_raw_parts(qh, b * dim),
+                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    ArrayArg::from_raw_parts(corpus.clone(), n * dim),
+                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    b as u32,
+                    dim as u32,
+                    rerank_c as u32,
+                    n_real as u32,
+                );
+            }
+            let sb = self.client.read_one(outh).unwrap();
+            let ib = self.client.read_one(oi).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
+            for qi in 0..b {
+                let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
+                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .filter(|&(s, i)| i < n_real && s > -3.0e37)
+                    .collect();
+                pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                pairs.truncate(k);
+                out_all.push(
+                    pairs
+                        .into_iter()
+                        .map(|(score, i)| SearchResult {
+                            id: self.ids[i].clone(),
+                            content: String::new(),
+                            score,
+                            metadata: None,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        out_all
     }
 
     /// The per-vector ids, in index order.
@@ -1366,6 +1482,17 @@ mod tests {
             reranked >= plain && reranked > 0.95,
             "rerank should recover recall: plain {plain:.3} -> reranked {reranked:.3}"
         );
+
+        // GPU f32 rerank must reproduce the CPU f32 rerank top-k per query.
+        let ids2: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let gpu_idx = GpuFlatIndex::build_turborabit(&vecs, ids2, 4).with_gpu_rerank(&vecs);
+        let gpu = gpu_idx.search_batch_reranked_gpu(&queries, k, c);
+        let cpu = gpu_idx.search_batch_reranked(&queries, k, c, &vecs);
+        for (g, cp) in gpu.iter().zip(&cpu) {
+            let gs: std::collections::HashSet<&str> = g.iter().map(|r| r.id.as_str()).collect();
+            let cs: std::collections::HashSet<&str> = cp.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(gs, cs, "GPU f32 rerank != CPU f32 rerank — kernel bug");
+        }
     }
 
     /// Warren's 8+8-bit residual rerank (no f32) must recover recall like the f32 rerank does — it tracks
