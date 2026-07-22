@@ -246,7 +246,8 @@ fn rerank_f32_dot(
 /// `reconstruct_rotated`. OOB/padded candidates (`cand ≥ n_real`) score −inf so the final top-k drops them.
 #[cube(launch_unchecked)]
 fn rerank_warren(
-    rq_full: &Array<f32>,
+    rq_t: &Array<f32>,
+    warren_rc: &Array<f32>,
     qc: &Array<f32>,
     cand_idx: &Array<u32>,
     codes_w: &Array<u32>,
@@ -265,7 +266,7 @@ fn rerank_warren(
 ) {
     let pos = ABSOLUTE_POS; // 0..b*cc
     if pos < (b * cc) as usize {
-        let (nn, dd, ccu) = (n as usize, dim as usize, cc as usize);
+        let (nn, bb, dd, ccu) = (n as usize, b as usize, dim as usize, cc as usize);
         let q = pos / ccu;
         let cand = cand_idx[pos] as usize;
         if cand < n_real as usize {
@@ -285,7 +286,8 @@ fn rerank_warren(
                 let r1 = ((c1_w[d * nw_byte + wib] >> shb) & 255u32) as f32;
                 let r2 = ((c2_w[d * nw_byte + wib] >> shb) & 255u32) as f32;
                 let r_full = sc * u + bi + s1 * r1 + s2 * r2;
-                acc += rq_full[q * dd + d] * r_full;
+                // rq_full[d] = R·q = R·(q−c) + R·c = rq_t[d][q] + warren_rc[d]  (rotation done on the GPU).
+                acc += (rq_t[d * bb + q] + warren_rc[d]) * r_full;
             }
             out[pos] = qc[q] + acc;
         } else {
@@ -1230,27 +1232,50 @@ impl WarrenRerankIndex {
             // coarse stage on the GPU: scan → top-C candidate indices (kept on device as `oi`).
             let oh = self.inner.scan_chunk(chunk, b);
             let (_os, oi) = self.inner.topk_pipeline(oh, b, rerank_c);
-            // per-query R·q = rq + R·c, and qc = ⟨q,c⟩.
-            let mut rqf = vec![0f32; b * dim];
+            // R lives in the inner TR4 index; the rerank's R·q is done on the GPU too (rq_t + warren_rc).
+            let r_w = match &self.inner.mode {
+                Mode::TurboRabit { r_w, .. } => r_w,
+                _ => unreachable!("WarrenRerankIndex inner is always TurboRabit"),
+            };
+            let centroid = self.quant.centroid();
+            let mut centered = vec![0f32; b * dim];
             let mut qcv = vec![0f32; b];
             for (qi, q) in chunk.iter().enumerate() {
-                let prep = self.quant.prepare_query(q);
-                for (d, (&r, &rc)) in prep.rq().iter().zip(&self.warren_rc).enumerate() {
-                    rqf[qi * dim + d] = r + rc;
+                let mut qc = 0.0f32;
+                for d in 0..dim {
+                    centered[qi * dim + d] = q[d] - centroid[d];
+                    qc += q[d] * centroid[d];
                 }
-                qcv[qi] = q.iter().zip(self.quant.centroid()).map(|(a, b)| a * b).sum();
+                qcv[qi] = qc;
             }
-            let rqh = client.create(cubecl::bytes::Bytes::from_elems(rqf));
+            let threads = 256u32;
+            // GPU rotation: centered [b][dim] → rq_t [dim][b].
+            let cenh = client.create(cubecl::bytes::Bytes::from_elems(centered));
+            let rqth = client.empty(dim * b * core::mem::size_of::<f32>());
+            let rot_count = CubeCount::Static(((dim * b) as u32).div_ceil(threads), 1, 1);
+            unsafe {
+                rotate_queries::launch_unchecked(
+                    client,
+                    rot_count,
+                    CubeDim::new_1d(threads),
+                    ArrayArg::from_raw_parts(cenh, b * dim),
+                    ArrayArg::from_raw_parts(r_w.clone(), dim * dim),
+                    ArrayArg::from_raw_parts(rqth.clone(), dim * b),
+                    b as u32,
+                    dim as u32,
+                );
+            }
+            let rch = client.create(cubecl::bytes::Bytes::from_elems(self.warren_rc.clone()));
             let qch = client.create(cubecl::bytes::Bytes::from_elems(qcv));
             let outh = client.empty(b * rerank_c * core::mem::size_of::<f32>());
-            let threads = 256u32;
             let total = (b * rerank_c) as u32;
             unsafe {
                 rerank_warren::launch_unchecked(
                     client,
                     CubeCount::Static(total.div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(rqh, b * dim),
+                    ArrayArg::from_raw_parts(rqth, dim * b),
+                    ArrayArg::from_raw_parts(rch, dim),
                     ArrayArg::from_raw_parts(qch, b),
                     ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
                     ArrayArg::from_raw_parts(self.inner.corpus_w.clone(), dim * (n / 8)),
