@@ -47,41 +47,89 @@ fn scan_sq8(
 }
 
 
-/// On-device top-k: one thread per query reads its `n` precomputed distances (already on the GPU from
-/// the scan) and keeps the `k` best in its own slice of the output buffers — so only `b*k` comes back,
-/// not the `b*n` distance matrix (the Phase 0 download bottleneck). Serial per query, but the scan did
-/// the heavy `b*n`-way parallel work; a full parallel reduction is a later optimisation.
+/// On-device top-k, parallel: `T` workers per query each keep a local top-k over a **disjoint** chunk
+/// of the `n` distances (so no index overlap), writing their partial into their own slice — no shared
+/// memory, no barriers. A cheap merge then reduces the `T*k` partials to the final `k`. Only `b*k`
+/// comes back, not the `b*n` matrix (Phase 0's download bottleneck), and the heavy scan is now
+/// `b*T`-way parallel instead of `b`-way.
+const TOPK_WORKERS: u32 = 256;
+
 #[cube(launch_unchecked)]
-fn topk_select(
+fn topk_partial(
     dists: &Array<f32>,
-    out_score: &mut Array<f32>,
-    out_idx: &mut Array<u32>,
+    ps: &mut Array<f32>,
+    pi: &mut Array<u32>,
     #[comptime] n: u32,
     #[comptime] b: u32,
+    #[comptime] t: u32,
     #[comptime] k: u32,
 ) {
-    let q = ABSOLUTE_POS;
-    if q < b as usize {
-        let (nn, kk) = (n as usize, k as usize);
-        let base = q * kk;
+    let pos = ABSOLUTE_POS; // 0..b*t
+    if pos < (b * t) as usize {
+        let (nn, tt, kk) = (n as usize, t as usize, k as usize);
+        let q = pos / tt;
+        let tid = pos % tt;
+        let chunk = (nn + tt - 1) / tt;
+        let start = tid * chunk;
+        let base = pos * kk; // = (q*t + tid)*k
         for j in 0..kk {
-            out_score[base + j] = -3.0e38f32;
-            out_idx[base + j] = 0u32;
+            ps[base + j] = -3.0e38f32;
+            pi[base + j] = 0u32;
         }
-        for i in 0..nn {
-            let d = dists[q * nn + i];
-            // find the current worst kept slot
+        for c in 0..chunk {
+            let i = start + c;
+            if i < nn {
+                let d = dists[q * nn + i];
+                let mut minj = 0usize;
+                let mut minv = ps[base];
+                for j in 1..kk {
+                    if ps[base + j] < minv {
+                        minv = ps[base + j];
+                        minj = j;
+                    }
+                }
+                if d > minv {
+                    ps[base + minj] = d;
+                    pi[base + minj] = i as u32;
+                }
+            }
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+fn topk_merge(
+    ps: &Array<f32>,
+    pi: &Array<u32>,
+    out_score: &mut Array<f32>,
+    out_idx: &mut Array<u32>,
+    #[comptime] b: u32,
+    #[comptime] t: u32,
+    #[comptime] k: u32,
+) {
+    let q = ABSOLUTE_POS; // 0..b
+    if q < b as usize {
+        let (tt, kk) = (t as usize, k as usize);
+        let obase = q * kk;
+        for j in 0..kk {
+            out_score[obase + j] = -3.0e38f32;
+            out_idx[obase + j] = 0u32;
+        }
+        let m = tt * kk;
+        let pbase = q * m;
+        for c in 0..m {
+            let d = ps[pbase + c];
             let mut minj = 0usize;
-            let mut minv = out_score[base];
+            let mut minv = out_score[obase];
             for j in 1..kk {
-                if out_score[base + j] < minv {
-                    minv = out_score[base + j];
+                if out_score[obase + j] < minv {
+                    minv = out_score[obase + j];
                     minj = j;
                 }
             }
             if d > minv {
-                out_score[base + minj] = d;
-                out_idx[base + minj] = i as u32;
+                out_score[obase + minj] = d;
+                out_idx[obase + minj] = pi[pbase + c];
             }
         }
     }
@@ -173,20 +221,37 @@ impl GpuFlatIndex {
                     dim as u32,
                 );
             }
-            // on-device top-k: reduce the b*n distances (still on the GPU) to b*k
+            // on-device top-k (parallel): b*T-way partial reduction over disjoint chunks, then merge.
+            let tw = TOPK_WORKERS as usize;
+            let ps = self.client.empty(b * tw * k * core::mem::size_of::<f32>());
+            let pi = self.client.empty(b * tw * k * core::mem::size_of::<u32>());
             let os = self.client.empty(b * k * core::mem::size_of::<f32>());
             let oi = self.client.empty(b * k * core::mem::size_of::<u32>());
-            let bt = b as u32;
+            let threads2 = 256u32;
+            let nthreads = (b as u32) * TOPK_WORKERS;
             unsafe {
-                topk_select::launch_unchecked(
+                topk_partial::launch_unchecked(
                     &self.client,
-                    CubeCount::Static(bt.div_ceil(64), 1, 1),
-                    CubeDim::new_1d(64),
+                    CubeCount::Static(nthreads.div_ceil(threads2), 1, 1),
+                    CubeDim::new_1d(threads2),
                     ArrayArg::from_raw_parts(oh, b * n),
-                    ArrayArg::from_raw_parts(os.clone(), b * k),
-                    ArrayArg::from_raw_parts(oi.clone(), b * k),
+                    ArrayArg::from_raw_parts(ps.clone(), b * tw * k),
+                    ArrayArg::from_raw_parts(pi.clone(), b * tw * k),
                     n as u32,
                     b as u32,
+                    TOPK_WORKERS,
+                    k as u32,
+                );
+                topk_merge::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static((b as u32).div_ceil(64), 1, 1),
+                    CubeDim::new_1d(64),
+                    ArrayArg::from_raw_parts(ps, b * tw * k),
+                    ArrayArg::from_raw_parts(pi, b * tw * k),
+                    ArrayArg::from_raw_parts(os.clone(), b * k),
+                    ArrayArg::from_raw_parts(oi.clone(), b * k),
+                    b as u32,
+                    TOPK_WORKERS,
                     k as u32,
                 );
             }
