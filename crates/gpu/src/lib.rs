@@ -177,6 +177,62 @@ fn scan_turborabit_tiled(
     }
 }
 
+/// GPU Warren residual rerank: **one thread per (query, candidate)** recomputes the residual-refined dot on
+/// device, moving the `O(C·dim)` rerank off the CPU (which capped the two-stage at ~1000 QPS). It gathers
+/// the candidate's 4-bit scan code (nibble) + 8+8 residual (byte) and evaluates
+/// `⟨q,x⟩ = qc + Σ_d rq_full[d]·(scale·u + bias + step1·r1 + step2·r2)`, where `bias = scale·c_B + lo1 + lo2`
+/// folds the grid constant and both residual offsets — the same value the CPU path gets via
+/// `reconstruct_rotated`. OOB/padded candidates (`cand ≥ n_real`) score −inf so the final top-k drops them.
+#[cube(launch_unchecked)]
+fn rerank_warren(
+    rq_full: &Array<f32>,
+    qc: &Array<f32>,
+    cand_idx: &Array<u32>,
+    codes_w: &Array<u32>,
+    c1_w: &Array<u32>,
+    c2_w: &Array<u32>,
+    scale: &Array<f32>,
+    bias: &Array<f32>,
+    step1: &Array<f32>,
+    step2: &Array<f32>,
+    out: &mut Array<f32>,
+    #[comptime] n: u32,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+    #[comptime] cc: u32,
+    #[comptime] n_real: u32,
+) {
+    let pos = ABSOLUTE_POS; // 0..b*cc
+    if pos < (b * cc) as usize {
+        let (nn, dd, ccu) = (n as usize, dim as usize, cc as usize);
+        let q = pos / ccu;
+        let cand = cand_idx[pos] as usize;
+        if cand < n_real as usize {
+            let nw_nib = nn / 8usize;
+            let nw_byte = nn / 4usize;
+            let win = cand / 8usize;
+            let shn = ((cand % 8usize) as u32) * 4u32;
+            let wib = cand / 4usize;
+            let shb = ((cand % 4usize) as u32) * 8u32;
+            let sc = scale[cand];
+            let bi = bias[cand];
+            let s1 = step1[cand];
+            let s2 = step2[cand];
+            let mut acc = 0.0f32;
+            for d in 0..dd {
+                let u = ((codes_w[d * nw_nib + win] >> shn) & 15u32) as f32;
+                let r1 = ((c1_w[d * nw_byte + wib] >> shb) & 255u32) as f32;
+                let r2 = ((c2_w[d * nw_byte + wib] >> shb) & 255u32) as f32;
+                let r_full = sc * u + bi + s1 * r1 + s2 * r2;
+                acc += rq_full[q * dd + d] * r_full;
+            }
+            out[pos] = qc[q] + acc;
+        } else {
+            out[pos] = -3.0e38f32;
+        }
+    }
+}
+
 /// On-device top-k, parallel: `T` workers per query each keep a local top-k over a **disjoint** chunk
 /// of the `n` distances (so no index overlap), writing their partial into their own slice — no shared
 /// memory, no barriers. A multi-level merge tree ([`GpuFlatIndex::topk_pipeline`]) reduces the `T*k`
@@ -850,6 +906,14 @@ pub struct WarrenRerankIndex {
     /// Per-vector 4-bit codes; drive `reconstruct_rotated` (the coarse reconstruction the residual refines).
     codes: Vec<TurboRabitCode>,
     res: Vec<WarrenRes>,
+    /// GPU-resident residual for [`Self::search_batch_gpu`]: byte-packed 8-bit levels `[dim][n/4]` plus the
+    /// per-vector `scale`/`bias`/`step1`/`step2` (`bias = scale·c_B + lo1 + lo2`). No f32 — 16 bits/dim.
+    c1_w: cubecl::server::Handle,
+    c2_w: cubecl::server::Handle,
+    g_scale: cubecl::server::Handle,
+    g_bias: cubecl::server::Handle,
+    g_step1: cubecl::server::Handle,
+    g_step2: cubecl::server::Handle,
 }
 
 impl WarrenRerankIndex {
@@ -862,9 +926,19 @@ impl WarrenRerankIndex {
         let quant = TurboRabitQuantizer::fit(vecs, bits);
         let warren_rc = quant.rotate(quant.centroid());
 
+        // GPU residual arrays: byte-packed 8-bit levels [dim][n/4] + per-vector scale/bias/step1/step2,
+        // padded to the inner index's n (padded rows stay zero → they score −inf at rerank).
+        let (dim, n) = (inner.dim, inner.n);
+        let cb = -(((1u32 << bits) - 1) as f32) / 2.0;
+        let nwb = n / 4;
+        let mut c1_w = vec![0u32; dim * nwb];
+        let mut c2_w = vec![0u32; dim * nwb];
+        let (mut g_scale, mut g_bias) = (vec![0f32; n], vec![0f32; n]);
+        let (mut g_step1, mut g_step2) = (vec![0f32; n], vec![0f32; n]);
+
         let mut codes = Vec::with_capacity(vecs.len());
         let mut res = Vec::with_capacity(vecs.len());
-        for v in vecs {
+        for (i, v) in vecs.iter().enumerate() {
             let code = quant.encode(v);
             // residual e = R·(x−c) − reconstruct_rotated(code), then two 8-bit levels (each rescaled).
             let r_recon = quant.reconstruct_rotated(&code);
@@ -874,10 +948,39 @@ impl WarrenRerankIndex {
             let (lo1, step1, c1) = warren_quant(&e);
             let e2: Vec<f32> = e.iter().zip(&c1).map(|(&x, &c)| x - (lo1 + c as f32 * step1)).collect();
             let (lo2, step2, c2) = warren_quant(&e2);
+
+            // pack residual codes [dim][n/4] (byte per code) and the folded per-vector scalars for the GPU.
+            for d in 0..dim {
+                c1_w[d * nwb + i / 4] |= (c1[d] as u32) << (8 * (i % 4) as u32);
+                c2_w[d * nwb + i / 4] |= (c2[d] as u32) << (8 * (i % 4) as u32);
+            }
+            let l = code.dtc_sq.sqrt();
+            let gnorm = code.codes.iter().map(|&u| { let g = u as f32 + cb; g * g }).sum::<f32>().sqrt();
+            let scale = if gnorm > 0.0 && l > f32::EPSILON { l / gnorm } else { 0.0 };
+            g_scale[i] = scale;
+            g_bias[i] = scale * cb + lo1 + lo2;
+            g_step1[i] = step1;
+            g_step2[i] = step2;
+
             codes.push(code);
             res.push(WarrenRes { lo1, step1, lo2, step2, c1, c2 });
         }
-        Self { inner, quant, warren_rc, codes, res }
+
+        let up = |v: Vec<u32>| inner.client.create(cubecl::bytes::Bytes::from_elems(v));
+        let upf = |v: Vec<f32>| inner.client.create(cubecl::bytes::Bytes::from_elems(v));
+        Self {
+            c1_w: up(c1_w),
+            c2_w: up(c2_w),
+            g_scale: upf(g_scale),
+            g_bias: upf(g_bias),
+            g_step1: upf(g_step1),
+            g_step2: upf(g_step2),
+            inner,
+            quant,
+            warren_rc,
+            codes,
+            res,
+        }
     }
 
     /// Two-stage search: GPU 4-bit scan → top-`rerank_c` → **8-bit residual rerank** → top-`k`.
@@ -925,6 +1028,87 @@ impl WarrenRerankIndex {
                     .collect()
             })
             .collect()
+    }
+
+    /// Two-stage search with the rerank **on the GPU**: coarse 4-bit scan → top-`rerank_c` → the
+    /// `rerank_warren` kernel recomputes the residual-refined dot on device → a cheap CPU top-`k` over the
+    /// `rerank_c` refined scores. Same result as [`search_batch`](Self::search_batch) (which reranks on the
+    /// CPU) but the `O(C·dim)` work runs in parallel — this is what uncaps the ~1000-QPS CPU-rerank ceiling.
+    pub fn search_batch_gpu(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+        let ids = self.inner.ids();
+        let (dim, n) = (self.inner.dim, self.inner.n);
+        let n_real = ids.len();
+        let client = &self.inner.client;
+        let mut out_all = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for chunk in queries.chunks(batch) {
+            let b = chunk.len();
+            // coarse stage on the GPU: scan → top-C candidate indices (kept on device as `oi`).
+            let oh = self.inner.scan_chunk(chunk, b);
+            let (_os, oi) = self.inner.topk_pipeline(oh, b, rerank_c);
+            // per-query R·q = rq + R·c, and qc = ⟨q,c⟩.
+            let mut rqf = vec![0f32; b * dim];
+            let mut qcv = vec![0f32; b];
+            for (qi, q) in chunk.iter().enumerate() {
+                let prep = self.quant.prepare_query(q);
+                for (d, (&r, &rc)) in prep.rq().iter().zip(&self.warren_rc).enumerate() {
+                    rqf[qi * dim + d] = r + rc;
+                }
+                qcv[qi] = q.iter().zip(self.quant.centroid()).map(|(a, b)| a * b).sum();
+            }
+            let rqh = client.create(cubecl::bytes::Bytes::from_elems(rqf));
+            let qch = client.create(cubecl::bytes::Bytes::from_elems(qcv));
+            let outh = client.empty(b * rerank_c * core::mem::size_of::<f32>());
+            let threads = 256u32;
+            let total = (b * rerank_c) as u32;
+            unsafe {
+                rerank_warren::launch_unchecked(
+                    client,
+                    CubeCount::Static(total.div_ceil(threads), 1, 1),
+                    CubeDim::new_1d(threads),
+                    ArrayArg::from_raw_parts(rqh, b * dim),
+                    ArrayArg::from_raw_parts(qch, b),
+                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    ArrayArg::from_raw_parts(self.inner.corpus_w.clone(), dim * (n / 8)),
+                    ArrayArg::from_raw_parts(self.c1_w.clone(), dim * (n / 4)),
+                    ArrayArg::from_raw_parts(self.c2_w.clone(), dim * (n / 4)),
+                    ArrayArg::from_raw_parts(self.g_scale.clone(), n),
+                    ArrayArg::from_raw_parts(self.g_bias.clone(), n),
+                    ArrayArg::from_raw_parts(self.g_step1.clone(), n),
+                    ArrayArg::from_raw_parts(self.g_step2.clone(), n),
+                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    n as u32,
+                    b as u32,
+                    dim as u32,
+                    rerank_c as u32,
+                    n_real as u32,
+                );
+            }
+            let sb = client.read_one(outh).unwrap();
+            let ib = client.read_one(oi).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
+            for qi in 0..b {
+                let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
+                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .filter(|&(s, i)| i < n_real && s > -3.0e37)
+                    .collect();
+                pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                pairs.truncate(k);
+                out_all.push(
+                    pairs
+                        .into_iter()
+                        .map(|(score, i)| SearchResult {
+                            id: ids[i].clone(),
+                            content: String::new(),
+                            score,
+                            metadata: None,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        out_all
     }
 
     /// Nearest `k` to a single query.
@@ -1229,5 +1413,14 @@ mod tests {
             warrenrr > plain && warrenrr >= f32rr - 0.05 && warrenrr > 0.9,
             "warren rerank: plain {plain:.3}, f32 {f32rr:.3}, warren {warrenrr:.3}"
         );
+
+        // The GPU rerank kernel must reproduce the CPU rerank (the tested oracle) top-k per query.
+        let gpu = warren.search_batch_gpu(&queries, k, c);
+        let cpu = warren.search_batch(&queries, k, c);
+        for (g, cp) in gpu.iter().zip(&cpu) {
+            let gs: std::collections::HashSet<&str> = g.iter().map(|r| r.id.as_str()).collect();
+            let cs: std::collections::HashSet<&str> = cp.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(gs, cs, "GPU Warren rerank != CPU Warren rerank — kernel bug");
+        }
     }
 }

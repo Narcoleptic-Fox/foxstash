@@ -58,11 +58,14 @@ fn main() {
         println!("{name:>8} {pr:>9.4} {rr:>9.4} {pq:>9.0} {rq:>9.0}");
     }
 
-    // Warren: 4-bit scan + 8+8 residual rerank, NO f32. Compare its recall to TR4's f32 rerank (0.999).
+    // Warren: 4-bit scan + 8+8 residual rerank, NO f32. CPU-rerank vs GPU-gather-rerank (same result).
     let warren = WarrenRerankIndex::build(&vecs, ids.clone(), 4);
     let wr = recall(&warren.search_batch(&qs, k, c));
     let wq = qps(&|| warren.search_batch(&qs, k, c));
-    println!("{:>8} {:>9} {wr:>9.4} {:>9} {wq:>9.0}   (8+8 residual, no f32)", "Warren", "-", "-");
+    let gr = recall(&warren.search_batch_gpu(&qs, k, c));
+    let gq = qps(&|| warren.search_batch_gpu(&qs, k, c));
+    println!("{:>8} {:>9} {wr:>9.4} {:>9} {wq:>9.0}   (8+8 residual, CPU rerank)", "Warren", "-", "-");
+    println!("{:>8} {:>9} {gr:>9.4} {:>9} {gq:>9.0}   (8+8 residual, GPU gather-rerank)", "Warren-G", "-", "-");
     // The rerank representation: f32 keeps 32 bits/dim; Warren's 8+8 residual is 16 bits/dim (no f32) and
     // reaches the same recall — half the rerank memory. (The 4-bit scan codes are shared with the coarse
     // stage either way.)
