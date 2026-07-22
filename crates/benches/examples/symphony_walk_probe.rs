@@ -105,7 +105,14 @@ fn main() {
     let dir = std::env::var("VECS_DIR").expect("set VECS_DIR");
     let meta = std::fs::read_to_string(format!("{dir}/meta.txt")).expect("meta.txt");
     let m: Vec<usize> = meta.split_whitespace().map(|x| x.parse().unwrap()).collect();
-    let (n_total, dim, nq_total) = (m[0], m[1], m[2]);
+    let (n_total, full_dim, nq_total) = (m[0], m[1], m[2]);
+    // CODE_DIM sweeps the code SIZE self-consistently: graph, codes, and walk all use the first
+    // `dim` dims, so navigation stays realistic at each size. A `dim`-byte SQ8 code has the same
+    // per-distance COST as a `dim`-bit (=dim/8-byte)... no — as a same-byte-count code of any kind,
+    // and the overhead ceiling depends on that cost vs the fixed heap/nav. So CODE_DIM=96 measures
+    // the ceiling for a ~96-byte-code walk ≈ the 1-bit/768-d compact operating point.
+    let dim: usize = env("CODE_DIM", &full_dim.to_string()).parse().unwrap();
+    assert!(dim <= full_dim);
     let n = env("N", "150000").parse::<usize>().unwrap().min(n_total);
     let mm: usize = env("M", "16").parse().unwrap();
     let efc: usize = env("EFC", "200").parse().unwrap();
@@ -113,15 +120,15 @@ fn main() {
     let k: usize = env("K", "10").parse().unwrap();
 
     let train: Vec<Vec<f32>> = read_f32(&format!("{dir}/train.bin"))
-        .chunks_exact(dim)
+        .chunks_exact(full_dim)
         .take(n)
-        .map(|r| r.to_vec())
+        .map(|r| r[..dim].to_vec())
         .collect();
     let nq = 200.min(nq_total);
     let queries: Vec<Vec<f32>> = read_f32(&format!("{dir}/test.bin"))
-        .chunks_exact(dim)
+        .chunks_exact(full_dim)
         .take(nq)
-        .map(|r| r.to_vec())
+        .map(|r| r[..dim].to_vec())
         .collect();
     println!("corpus {n} x {dim}  M={mm}(m0={}) efc={efc} ef={ef} k={k}  {nq} queries", mm * 2);
 
@@ -247,7 +254,7 @@ fn main() {
         t_scatter / t_ceil
     );
     println!(
-        "\nCONTIG buffer: {contig_gb:.2} GB vs codes {codes_gb:.2} GB  (SQ8 768 B/code, m0={})",
+        "\nCONTIG buffer: {contig_gb:.2} GB vs codes {codes_gb:.2} GB  (SQ8 {dim} B/code, m0={})",
         mm * 2
     );
     println!(
