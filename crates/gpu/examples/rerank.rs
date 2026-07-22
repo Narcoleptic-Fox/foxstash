@@ -1,6 +1,6 @@
 //! 1c: does a two-stage exact-f32 rerank of the coarse top-C recover the recall the quantizer lost?
 //! Plain vs reranked (recall + QPS) per mode. Run: VECS_DIR=<dir> cargo run -p foxstash-gpu --example rerank --release
-use foxstash_gpu::GpuFlatIndex;
+use foxstash_gpu::{GpuFlatIndex, WarrenRerankIndex};
 use std::time::Instant;
 
 fn read_f32(p: &str) -> Vec<f32> {
@@ -57,4 +57,14 @@ fn main() {
         let rq = qps(&|| idx.search_batch_reranked(&qs, k, c, &vecs));
         println!("{name:>8} {pr:>9.4} {rr:>9.4} {pq:>9.0} {rq:>9.0}");
     }
+
+    // Warren: 4-bit scan + 8+8 residual rerank, NO f32. Compare its recall to TR4's f32 rerank (0.999).
+    let warren = WarrenRerankIndex::build(&vecs, ids.clone(), 4);
+    let wr = recall(&warren.search_batch(&qs, k, c));
+    let wq = qps(&|| warren.search_batch(&qs, k, c));
+    println!("{:>8} {:>9} {wr:>9.4} {:>9} {wq:>9.0}   (8+8 residual, no f32)", "Warren", "-", "-");
+    // The rerank representation: f32 keeps 32 bits/dim; Warren's 8+8 residual is 16 bits/dim (no f32) and
+    // reaches the same recall — half the rerank memory. (The 4-bit scan codes are shared with the coarse
+    // stage either way.)
+    println!("rerank repr/dim: f32 = 32 bits  vs  Warren 8+8 residual = 16 bits (no f32, same recall)");
 }

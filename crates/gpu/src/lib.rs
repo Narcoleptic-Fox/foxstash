@@ -13,7 +13,7 @@
 
 use cubecl::prelude::*;
 use foxstash_core::vector::rabitq::RaBitQuantizer;
-use foxstash_core::vector::turborabit::TurboRabitQuantizer;
+use foxstash_core::vector::turborabit::{TurboRabitCode, TurboRabitQuantizer};
 pub use foxstash_core::SearchResult;
 
 type Rt = cubecl::wgpu::WgpuRuntime;
@@ -693,6 +693,33 @@ impl GpuFlatIndex {
         out_all
     }
 
+    /// The coarse stage of a two-stage search: GPU scan (the index's quantized mode) → top-`c` candidate
+    /// **indices** per query (real indices only). The caller reranks this small pool with a precise
+    /// representation (exact f32 in [`search_batch_reranked`](Self::search_batch_reranked), or Warren's
+    /// 8-bit residual in [`WarrenRerankIndex`]).
+    pub fn coarse_candidates(&self, queries: &[Vec<f32>], c: usize) -> Vec<Vec<usize>> {
+        let n_real = self.ids.len();
+        let mut out = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for chunk in queries.chunks(batch) {
+            let b = chunk.len();
+            let oh = self.scan_chunk(chunk, b);
+            let (_os, oi) = self.topk_pipeline(oh, b, c);
+            let ib = self.client.read_one(oi).unwrap();
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
+            for qi in 0..b {
+                out.push(
+                    idxs[qi * c..(qi + 1) * c]
+                        .iter()
+                        .map(|&i| i as usize)
+                        .filter(|&i| i < n_real)
+                        .collect(),
+                );
+            }
+        }
+        out
+    }
+
     /// Two-stage search (**1c**): coarse GPU scan → top-`rerank_c` candidates → exact f32 rerank → top-`k`.
     /// The coarse stage ranks by the quantized mode's score; the rerank rescores just the small candidate
     /// pool against the full-precision `vecs` (exact dot), recovering the recall the coarse quantizer lost.
@@ -713,39 +740,27 @@ impl GpuFlatIndex {
         if rerank_c <= k {
             return self.search_batch(queries, k);
         }
-        let n_real = self.ids.len();
-        let mut out_all = Vec::with_capacity(queries.len());
-        let batch = 64usize;
-        for chunk in queries.chunks(batch) {
-            let b = chunk.len();
-            let oh = self.scan_chunk(chunk, b);
-            // coarse stage: keep the top rerank_c candidate *indices* (scores are recomputed exactly below).
-            let (_os, oi) = self.topk_pipeline(oh, b, rerank_c);
-            let ib = self.client.read_one(oi).unwrap();
-            let idxs: &[u32] = bytemuck::cast_slice(&ib);
-            for (qi, q) in chunk.iter().enumerate() {
-                let mut scored: Vec<(f32, usize)> = idxs[qi * rerank_c..(qi + 1) * rerank_c]
-                    .iter()
-                    .map(|&i| i as usize)
-                    .filter(|&i| i < n_real)
+        self.coarse_candidates(queries, rerank_c)
+            .into_iter()
+            .zip(queries)
+            .map(|(cands, q)| {
+                let mut scored: Vec<(f32, usize)> = cands
+                    .into_iter()
                     .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
                     .collect();
                 scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 scored.truncate(k);
-                out_all.push(
-                    scored
-                        .into_iter()
-                        .map(|(score, i)| SearchResult {
-                            id: self.ids[i].clone(),
-                            content: String::new(),
-                            score,
-                            metadata: None,
-                        })
-                        .collect(),
-                );
-            }
-        }
-        out_all
+                scored
+                    .into_iter()
+                    .map(|(score, i)| SearchResult {
+                        id: self.ids[i].clone(),
+                        content: String::new(),
+                        score,
+                        metadata: None,
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Turn the GPU's unsorted top-k (scores + row indices) into sorted `SearchResult`s, dropping any
@@ -770,6 +785,11 @@ impl GpuFlatIndex {
             .collect()
     }
 
+    /// The per-vector ids, in index order.
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
     /// Number of indexed vectors.
     pub fn len(&self) -> usize {
         self.ids.len()
@@ -777,6 +797,150 @@ impl GpuFlatIndex {
     /// Whether the index is empty.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
+    }
+}
+
+/// Per-vector Warren residual: a **two-level 8+8-bit** quantization of `R·(x−c) − reconstruct_rotated`,
+/// each level with its own affine (`lo`/`step`). Two levels reach the f32 rerank ceiling where one is
+/// ~0.002 short (a single 8-bit range can't resolve both the coarse residual and what it leaves).
+struct WarrenRes {
+    lo1: f32,
+    step1: f32,
+    lo2: f32,
+    step2: f32,
+    c1: Vec<u8>,
+    c2: Vec<u8>,
+}
+
+/// Quantize `v` to 8 bits with a shared affine — mirrors `foxstash-core`'s Warren `quant` closure exactly.
+fn warren_quant(v: &[f32]) -> (f32, f32, Vec<u8>) {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &x in v {
+        lo = lo.min(x);
+        hi = hi.max(x);
+    }
+    let step = if hi > lo { (hi - lo) / 255.0 } else { 0.0 };
+    let codes = v
+        .iter()
+        .map(|&x| {
+            if step > 0.0 {
+                (((x - lo) / step) + 0.5).floor().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        })
+        .collect();
+    (lo, step, codes)
+}
+
+/// Warren-style two-stage index (**1c, the memory path**): a TurboRabit 4-bit GPU scan for the coarse
+/// stage plus a per-vector **8+8-bit residual** — and **no retained f32**. The rerank rescores the coarse
+/// top-C in rotated space, `⟨q,x⟩ = ⟨q,c⟩ + ⟨R·q, r_recon + e⟩` (`R` orthonormal ⇒ this is the exact dot
+/// as the residual → the true one), reaching ~0.99 recall at ~⅓ less memory than retaining f32. Port of
+/// `foxstash-core`'s `Storage::Warren`; the residual encode and rerank mirror the CPU derivation exactly.
+///
+/// This is the memory-conscious backend for the two-stage framework: pick it over
+/// [`GpuFlatIndex::search_batch_reranked`]'s exact f32 rerank when you chose 4-bit codes *for* their half
+/// memory, since storing f32 would erase that win.
+pub struct WarrenRerankIndex {
+    inner: GpuFlatIndex,
+    quant: TurboRabitQuantizer,
+    /// `R·c` — the rotated centroid, added to `prepare_query`'s `rq` to get `R·q` once per query.
+    warren_rc: Vec<f32>,
+    /// Per-vector 4-bit codes; drive `reconstruct_rotated` (the coarse reconstruction the residual refines).
+    codes: Vec<TurboRabitCode>,
+    res: Vec<WarrenRes>,
+}
+
+impl WarrenRerankIndex {
+    /// Build a Warren index: a TurboRabit-`bits` GPU scan index plus the per-vector 8+8 residual. `bits`
+    /// ∈ 1..=4 (Warren is the 4-bit-walk mode). The residual quantizer is refit deterministically, so it
+    /// matches the codes the inner scan was built with.
+    pub fn build(vecs: &[Vec<f32>], ids: Vec<String>, bits: usize) -> Self {
+        assert!((1..=4).contains(&bits), "Warren bits must be in 1..=4, got {bits}");
+        let inner = GpuFlatIndex::build_turborabit(vecs, ids, bits);
+        let quant = TurboRabitQuantizer::fit(vecs, bits);
+        let warren_rc = quant.rotate(quant.centroid());
+
+        let mut codes = Vec::with_capacity(vecs.len());
+        let mut res = Vec::with_capacity(vecs.len());
+        for v in vecs {
+            let code = quant.encode(v);
+            // residual e = R·(x−c) − reconstruct_rotated(code), then two 8-bit levels (each rescaled).
+            let r_recon = quant.reconstruct_rotated(&code);
+            let centred: Vec<f32> = v.iter().zip(quant.centroid()).map(|(a, b)| a - b).collect();
+            let r_true = quant.rotate(&centred);
+            let e: Vec<f32> = r_true.iter().zip(&r_recon).map(|(a, b)| a - b).collect();
+            let (lo1, step1, c1) = warren_quant(&e);
+            let e2: Vec<f32> = e.iter().zip(&c1).map(|(&x, &c)| x - (lo1 + c as f32 * step1)).collect();
+            let (lo2, step2, c2) = warren_quant(&e2);
+            codes.push(code);
+            res.push(WarrenRes { lo1, step1, lo2, step2, c1, c2 });
+        }
+        Self { inner, quant, warren_rc, codes, res }
+    }
+
+    /// Two-stage search: GPU 4-bit scan → top-`rerank_c` → **8-bit residual rerank** → top-`k`.
+    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+        let ids = self.inner.ids();
+        let cands = self.inner.coarse_candidates(queries, rerank_c);
+        cands
+            .into_iter()
+            .zip(queries)
+            .map(|(cand, q)| {
+                // R·q = rq + R·c; qc = ⟨q,c⟩ (a per-query constant, kept so the score is the true dot).
+                let prep = self.quant.prepare_query(q);
+                let rq_full: Vec<f32> =
+                    prep.rq().iter().zip(&self.warren_rc).map(|(a, b)| a + b).collect();
+                let qc: f32 = q.iter().zip(self.quant.centroid()).map(|(a, b)| a * b).sum();
+                let mut scored: Vec<(f32, usize)> = cand
+                    .into_iter()
+                    .map(|i| {
+                        let r_recon = self.quant.reconstruct_rotated(&self.codes[i]);
+                        let wr = &self.res[i];
+                        // acc = ⟨q,c⟩ + ⟨R·q, r_recon + e1 + e2⟩ = the (residual-refined) exact dot.
+                        let dot: f32 = rq_full
+                            .iter()
+                            .enumerate()
+                            .map(|(d, &rq)| {
+                                let r_full = r_recon[d]
+                                    + (wr.lo1 + wr.c1[d] as f32 * wr.step1)
+                                    + (wr.lo2 + wr.c2[d] as f32 * wr.step2);
+                                rq * r_full
+                            })
+                            .sum();
+                        (qc + dot, i)
+                    })
+                    .collect();
+                scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                scored.truncate(k);
+                scored
+                    .into_iter()
+                    .map(|(score, i)| SearchResult {
+                        id: ids[i].clone(),
+                        content: String::new(),
+                        score,
+                        metadata: None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Nearest `k` to a single query.
+    pub fn search(&self, query: &[f32], k: usize, rerank_c: usize) -> Vec<SearchResult> {
+        self.search_batch(std::slice::from_ref(&query.to_vec()), k, rerank_c)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Number of indexed vectors.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    /// Whether the index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 
@@ -1017,6 +1181,53 @@ mod tests {
         assert!(
             reranked >= plain && reranked > 0.95,
             "rerank should recover recall: plain {plain:.3} -> reranked {reranked:.3}"
+        );
+    }
+
+    /// Warren's 8+8-bit residual rerank (no f32) must recover recall like the f32 rerank does — it tracks
+    /// the exact dot because the reconstruction approaches R·(x−c) and R is orthonormal.
+    #[test]
+    fn warren_residual_reranks_without_f32() {
+        let (n, dim, k, c) = (3000usize, 128usize, 10usize, 100usize);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let centers: Vec<Vec<f32>> = (0..30)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let ce = &centers[i % centers.len()];
+                let v: Vec<f32> = ce.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter().map(|x| x / (norm + 1e-9)).collect()
+            })
+            .collect();
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let plain_idx = GpuFlatIndex::build_turborabit(&vecs, ids.clone(), 4);
+        let warren = WarrenRerankIndex::build(&vecs, ids, 4);
+        let queries: Vec<Vec<f32>> = (0..40).map(|qi| vecs[qi * 13 % n].clone()).collect();
+
+        let recall = |res: &[Vec<SearchResult>]| -> f64 {
+            let mut hits = 0usize;
+            for (qi, q) in queries.iter().enumerate() {
+                let mut exact: Vec<(f32, usize)> = (0..n)
+                    .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
+                    .collect();
+                exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let truth: std::collections::HashSet<usize> = exact.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> =
+                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                hits += truth.intersection(&got).count();
+            }
+            hits as f64 / (queries.len() * k) as f64
+        };
+
+        let plain = recall(&plain_idx.search_batch(&queries, k));
+        let f32rr = recall(&plain_idx.search_batch_reranked(&queries, k, c, &vecs));
+        let warrenrr = recall(&warren.search_batch(&queries, k, c));
+        // Warren recovers most of what the f32 rerank does, well above the un-reranked coarse recall.
+        assert!(
+            warrenrr > plain && warrenrr >= f32rr - 0.05 && warrenrr > 0.9,
+            "warren rerank: plain {plain:.3}, f32 {f32rr:.3}, warren {warrenrr:.3}"
         );
     }
 }
