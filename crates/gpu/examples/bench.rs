@@ -17,8 +17,8 @@ fn main() {
     let sizes: Vec<usize> = std::env::var("SIZES").unwrap_or("20000,50000,100000,200000".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
     println!(
-        "{:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
-        "N", "SQ8 q", "SQ8 r", "Sgn1 q", "Sgn1 r", "RbQ q", "RbQ r"
+        "{:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "N", "SQ8 q", "SQ8 r", "Sgn1 q", "Sgn1 r", "RbQ q", "RbQ r", "TR4 q", "TR4 r"
     );
     for n in sizes {
         let vecs: Vec<Vec<f32>> = train[..n * dim].chunks_exact(dim).map(|r| r.to_vec()).collect();
@@ -43,7 +43,8 @@ fn main() {
         };
         let (sq8_q, sq8_r) = bench(&GpuFlatIndex::build(&vecs, ids.clone()));
         let (s1_q, s1_r) = bench(&GpuFlatIndex::build_sign1(&vecs, ids.clone()));
-        let (rq_q, rq_r) = bench(&GpuFlatIndex::build_rabitq(&vecs, ids));
-        println!("{n:>8} {sq8_q:>8.0} {sq8_r:>8.4} {s1_q:>8.0} {s1_r:>8.4} {rq_q:>8.0} {rq_r:>8.4}");
+        let (rq_q, rq_r) = bench(&GpuFlatIndex::build_rabitq(&vecs, ids.clone()));
+        let (tr_q, tr_r) = bench(&GpuFlatIndex::build_turborabit(&vecs, ids, 4));
+        println!("{n:>8} {sq8_q:>8.0} {sq8_r:>8.4} {s1_q:>8.0} {s1_r:>8.4} {rq_q:>8.0} {rq_r:>8.4} {tr_q:>8.0} {tr_r:>8.4}");
     }
 }
