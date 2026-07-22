@@ -1346,6 +1346,173 @@ impl WarrenRerankIndex {
     }
 }
 
+/// Lloyd's k-means, deterministic (evenly-spaced init — the crate has no `rand` outside tests). Returns
+/// `(centroids[nlist][dim], assignment[n])`. Build-time only; a few iterations suffice for IVF cells.
+fn kmeans(vecs: &[Vec<f32>], nlist: usize, iters: usize) -> (Vec<Vec<f32>>, Vec<usize>) {
+    let (n, dim) = (vecs.len(), vecs[0].len());
+    let mut cent: Vec<Vec<f32>> = (0..nlist).map(|i| vecs[(i * n) / nlist].clone()).collect();
+    let mut assign = vec![0usize; n];
+    for _ in 0..iters {
+        for (vi, v) in vecs.iter().enumerate() {
+            let mut best = 0usize;
+            let mut bestd = f32::INFINITY;
+            for (ci, c) in cent.iter().enumerate() {
+                let d: f32 = v.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum();
+                if d < bestd {
+                    bestd = d;
+                    best = ci;
+                }
+            }
+            assign[vi] = best;
+        }
+        let mut sums = vec![vec![0f64; dim]; nlist];
+        let mut cnts = vec![0usize; nlist];
+        for (vi, v) in vecs.iter().enumerate() {
+            let a = assign[vi];
+            cnts[a] += 1;
+            for d in 0..dim {
+                sums[a][d] += v[d] as f64;
+            }
+        }
+        for ci in 0..nlist {
+            if cnts[ci] > 0 {
+                for d in 0..dim {
+                    cent[ci][d] = (sums[ci][d] / cnts[ci] as f64) as f32;
+                }
+            }
+        }
+    }
+    (cent, assign)
+}
+
+/// GPU **IVF** index (Phase 2 — the scale lever). Cluster the corpus into `nlist` cells (k-means); at
+/// query time scan only the `nprobe` nearest cells instead of all `n`, so the scan is `~n·nprobe/nlist`
+/// distances — **sub-linear in n**, where the flat scan is O(n). Centroid search runs on the CPU (`nlist`
+/// is small); the per-cell candidate scan reuses the exact f32 gather kernel [`rerank_f32_dot`]. First cut:
+/// correct + sub-linear, exact f32 candidates (recall bounded only by whether the true NN is in a probed
+/// cell). The cell scan is a scattered gather (not yet reordered contiguous-by-cell) — a follow-up.
+pub struct GpuIvfIndex {
+    client: Client,
+    /// Full-precision corpus, row-major `[n][dim]`, for the exact candidate scan.
+    corpus_f32: cubecl::server::Handle,
+    /// `[nlist][dim]` cell centroids (CPU — centroid search is small).
+    centroids: Vec<Vec<f32>>,
+    /// Inverted lists: `cells[c]` = original vector indices assigned to cell `c`.
+    cells: Vec<Vec<u32>>,
+    max_cell: usize,
+    ids: Vec<String>,
+    n: usize,
+    dim: usize,
+}
+
+impl GpuIvfIndex {
+    /// Build: k-means into `nlist` cells (`iters` Lloyd iterations), then upload the f32 corpus.
+    pub fn build(vecs: &[Vec<f32>], ids: Vec<String>, nlist: usize, iters: usize) -> Self {
+        assert!(!vecs.is_empty(), "empty corpus");
+        assert!(nlist >= 1 && nlist <= vecs.len(), "nlist must be in 1..=n");
+        let (n, dim) = (vecs.len(), vecs[0].len());
+        let (centroids, assign) = kmeans(vecs, nlist, iters);
+        let mut cells = vec![Vec::new(); nlist];
+        for (vi, &a) in assign.iter().enumerate() {
+            cells[a].push(vi as u32);
+        }
+        let max_cell = cells.iter().map(|c| c.len()).max().unwrap_or(0);
+
+        let mut f = vec![0f32; n * dim];
+        for (i, v) in vecs.iter().enumerate() {
+            f[i * dim..i * dim + dim].copy_from_slice(v);
+        }
+        let client = Rt::client(&Default::default());
+        let corpus_f32 = client.create(cubecl::bytes::Bytes::from_elems(f));
+        Self { client, corpus_f32, centroids, cells, max_cell, ids, n, dim }
+    }
+
+    /// Nearest `k` for many queries, probing the `nprobe` nearest cells. Higher `nprobe` → higher recall,
+    /// more candidates scanned (recall→1 as nprobe→nlist, which is just the flat scan).
+    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, nprobe: usize) -> Vec<Vec<SearchResult>> {
+        let (n, dim) = (self.n, self.dim);
+        let nprobe = nprobe.min(self.centroids.len());
+        let max_cand = nprobe * self.max_cell.max(1); // fixed candidate width (padded with the n sentinel)
+        let mut out_all = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for chunk in queries.chunks(batch) {
+            let b = chunk.len();
+            let mut qf = vec![0f32; b * dim];
+            let mut cand = vec![n as u32; b * max_cand]; // sentinel n ≥ n_real ⇒ scored −inf, dropped
+            for (qi, q) in chunk.iter().enumerate() {
+                qf[qi * dim..qi * dim + dim].copy_from_slice(q);
+                // centroid search on the CPU: the nprobe nearest cells for this query.
+                let mut cd: Vec<(f32, usize)> = self
+                    .centroids
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, c)| (q.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(), ci))
+                    .collect();
+                cd.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut w = qi * max_cand;
+                for &(_, ci) in cd.iter().take(nprobe) {
+                    for &vidx in &self.cells[ci] {
+                        cand[w] = vidx;
+                        w += 1;
+                    }
+                }
+            }
+            // exact f32 gather-scan of the probed candidates (reuses the rerank kernel).
+            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qf));
+            let ch = self.client.create(cubecl::bytes::Bytes::from_elems(cand.clone()));
+            let outh = self.client.empty(b * max_cand * core::mem::size_of::<f32>());
+            let threads = 256u32;
+            unsafe {
+                rerank_f32_dot::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b * max_cand) as u32).div_ceil(threads), 1, 1),
+                    CubeDim::new_1d(threads),
+                    ArrayArg::from_raw_parts(qh, b * dim),
+                    ArrayArg::from_raw_parts(ch, b * max_cand),
+                    ArrayArg::from_raw_parts(self.corpus_f32.clone(), n * dim),
+                    ArrayArg::from_raw_parts(outh.clone(), b * max_cand),
+                    b as u32,
+                    dim as u32,
+                    max_cand as u32,
+                    n as u32,
+                );
+            }
+            let sb = self.client.read_one(outh).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            for qi in 0..b {
+                let base = qi * max_cand;
+                let mut pairs: Vec<(f32, usize)> = (0..max_cand)
+                    .map(|j| (scores[base + j], cand[base + j] as usize))
+                    .filter(|&(s, i)| i < n && s > -3.0e37)
+                    .collect();
+                pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                pairs.truncate(k);
+                out_all.push(
+                    pairs
+                        .into_iter()
+                        .map(|(score, i)| SearchResult {
+                            id: self.ids[i].clone(),
+                            content: String::new(),
+                            score,
+                            metadata: None,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        out_all
+    }
+
+    /// Number of indexed vectors.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    /// Whether the index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1642,6 +1809,27 @@ mod tests {
             warrenrr > plain && warrenrr >= f32rr - 0.05 && warrenrr > 0.9,
             "warren rerank: plain {plain:.3}, f32 {f32rr:.3}, warren {warrenrr:.3}"
         );
+
+        // IVF: probing more cells raises recall toward exact; enough probes ⇒ near-exact.
+        let ivf = GpuIvfIndex::build(&vecs, (0..n).map(|i| i.to_string()).collect(), 32, 6);
+        let recall_ivf = |nprobe: usize| -> f64 {
+            let res = ivf.search_batch(&queries, k, nprobe);
+            let mut hits = 0usize;
+            for (qi, q) in queries.iter().enumerate() {
+                let mut ex: Vec<(f32, usize)> = (0..n)
+                    .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
+                    .collect();
+                ex.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let truth: std::collections::HashSet<usize> = ex.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> =
+                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                hits += truth.intersection(&got).count();
+            }
+            hits as f64 / (queries.len() * k) as f64
+        };
+        let lo = recall_ivf(1);
+        let hi = recall_ivf(16);
+        assert!(hi >= lo && hi > 0.9, "IVF recall should rise with nprobe: p1 {lo:.3} -> p16 {hi:.3}");
 
         // The GPU rerank kernel must reproduce the CPU rerank (the tested oracle) top-k per query.
         let gpu = warren.search_batch_gpu(&queries, k, c);
