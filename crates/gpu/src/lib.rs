@@ -117,11 +117,12 @@ fn scan_rabitq(
 }
 
 /// Coalesced TurboRabit scan (multi-bit, `foxstash`'s `turborabit4` default). `B`-bit codes are `u8`
-/// values `< 2^B`, byte-packed 4/`u32` exactly like SQ8. `ip = Σ code_d · rq[d]` with the rotated query
-/// `rq = R·(q−c)`; the estimated `‖x−q‖² = dtc_sq + ‖q−c‖² + f_rescale·(ip + cb_sum)`. We rank by the
-/// negated distance (drop the per-query `‖q−c‖²`): `score = −(dtc_sq + f_rescale·(ip + cb_sum))`, larger =
-/// nearer. `cb_sum` (`c_B·Σrq`) is per-query — passed as a `[b]` array — because it multiplies the
-/// per-vector `f_rescale` and so cannot be dropped as a global constant.
+/// values `< 2^B` packed `cpw` per `u32` (`bpc` bits each): **nibble-packing** (`cpw=8, bpc=4`) halves the
+/// code bandwidth for `B ≤ 4` — the lever that lets 4-bit beat SQ8's 8-bit; `B ∈ 5..=8` byte-packs like
+/// SQ8 (`cpw=4, bpc=8`). `ip = Σ code_d · rq[d]` with the rotated query `rq = R·(q−c)`; the estimated
+/// `‖x−q‖² = dtc_sq + ‖q−c‖² + f_rescale·(ip + cb_sum)`. Rank by the negated distance (drop the per-query
+/// `‖q−c‖²`): `score = −(dtc_sq + f_rescale·(ip + cb_sum))`, larger = nearer. `cb_sum` (`c_B·Σrq`) is
+/// per-query — passed as a `[b]` array — because it multiplies the per-vector `f_rescale`.
 #[cube(launch_unchecked)]
 fn scan_turborabit(
     rq_t: &Array<f32>,
@@ -133,18 +134,21 @@ fn scan_turborabit(
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
+    #[comptime] cpw: u32,
+    #[comptime] bpc: u32,
+    #[comptime] mask: u32,
 ) {
     let pos = ABSOLUTE_POS;
     if pos < out.len() {
-        let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
+        let (nn, bb, dd, cw) = (n as usize, b as usize, dim as usize, cpw as usize);
         let (q, i) = (pos / nn, pos % nn);
-        let nw = nn / 4usize;
-        let wi = i / 4usize;
-        let sh = ((i % 4usize) as u32) * 8u32;
+        let nw = nn / cw;
+        let wi = i / cw;
+        let sh = ((i % cw) as u32) * bpc;
         let mut ip = 0.0f32;
         for d in 0..dd {
             let word = codes_w[d * nw + wi];
-            let c = (word >> sh) & 255u32;
+            let c = (word >> sh) & mask;
             ip += (c as f32) * rq_t[d * bb + q];
         }
         out[pos] = -(dtc_sq[i] + f_rescale[i] * (ip + cb_sum[q]));
@@ -254,12 +258,14 @@ enum Mode {
         dtc_sq: cubecl::server::Handle,
         est_factor: cubecl::server::Handle,
     },
-    /// Multi-bit TurboRabit (`turborabit4` = 4-bit is the `foxstash` default). `B`-bit codes byte-packed
-    /// 4/u32 like SQ8, plus per-vector `dtc_sq`/`f_rescale` device arrays and the fitted quantizer.
+    /// Multi-bit TurboRabit (`turborabit4` = 4-bit is the `foxstash` default). `B`-bit codes packed `cpw`
+    /// per u32 (8 nibbles for `B ≤ 4`, 4 bytes for `B ∈ 5..=8`), plus per-vector `dtc_sq`/`f_rescale`
+    /// device arrays and the fitted quantizer.
     TurboRabit {
         quant: Box<TurboRabitQuantizer>,
         dtc_sq: cubecl::server::Handle,
         f_rescale: cubecl::server::Handle,
+        cpw: u32,
     },
 }
 
@@ -385,16 +391,19 @@ impl GpuFlatIndex {
     }
 
     /// Multi-bit TurboRabit index (`total_bits` ∈ 1..=8; 4 = the `turborabit4` default). Fits a
-    /// `TurboRabitQuantizer`, byte-packs the `B`-bit codes 4/`u32` like SQ8, and uploads the two per-vector
-    /// estimator scalars. Codes are stored one byte each (not bit-packed to `B`) — the coalesced-scan and
-    /// correctness win first; nibble-packing 4-bit codes to halve bandwidth is the follow-up lever.
+    /// `TurboRabitQuantizer` and packs the `B`-bit codes: `B ≤ 4` **nibble-packs** 8/`u32` (½ the bandwidth
+    /// of SQ8 — what lets 4-bit beat SQ8 on the GPU), `B ∈ 5..=8` byte-packs 4/`u32`. Uploads the two
+    /// per-vector estimator scalars.
     pub fn build_turborabit(vecs: &[Vec<f32>], ids: Vec<String>, total_bits: usize) -> Self {
         assert!(!vecs.is_empty(), "empty corpus");
         let dim = vecs[0].len();
         let n = vecs.len().div_ceil(32) * 32;
 
         let quant = TurboRabitQuantizer::fit(vecs, total_bits);
-        let nw = n / 4;
+        // Nibble-pack when the codes fit 4 bits (8/u32); otherwise byte-pack (4/u32). n is a multiple of
+        // 32, so both n/8 and n/4 are exact.
+        let (cpw, bpc) = if total_bits <= 4 { (8usize, 4u32) } else { (4usize, 8u32) };
+        let nw = n / cpw;
         let mut cw = vec![0u32; dim * nw];
         // Padded rows must lose: sentinel dtc_sq=3e38 + f_rescale=0 ⇒ score −3e38 (see build_rabitq).
         let mut dtc = vec![3.0e38f32; n];
@@ -402,7 +411,7 @@ impl GpuFlatIndex {
         for (i, v) in vecs.iter().enumerate() {
             let code = quant.encode(v);
             for d in 0..dim {
-                cw[d * nw + i / 4] |= (code.codes[d] as u32) << (8 * (i % 4) as u32);
+                cw[d * nw + i / cpw] |= (code.codes[d] as u32) << (bpc * (i % cpw) as u32);
             }
             dtc[i] = code.dtc_sq;
             fr[i] = code.f_rescale;
@@ -415,7 +424,7 @@ impl GpuFlatIndex {
         Self {
             client,
             corpus_w,
-            mode: Mode::TurboRabit { quant: Box::new(quant), dtc_sq, f_rescale },
+            mode: Mode::TurboRabit { quant: Box::new(quant), dtc_sq, f_rescale, cpw: cpw as u32 },
             ids,
             n,
             dim,
@@ -499,7 +508,7 @@ impl GpuFlatIndex {
                     );
                 }
             }
-            Mode::TurboRabit { quant, dtc_sq, f_rescale } => {
+            Mode::TurboRabit { quant, dtc_sq, f_rescale, cpw } => {
                 // Per query: rotate into TurboRabit space (rq to [dim][b]) and fold the grid-offset cb_sum.
                 let mut cbs = vec![0f32; b];
                 for (qi, q) in chunk.iter().enumerate() {
@@ -509,6 +518,9 @@ impl GpuFlatIndex {
                     }
                     cbs[qi] = prep.cb_sum();
                 }
+                let cw = *cpw as usize;
+                let bpc = 32u32 / cpw;
+                let mask = (1u32 << bpc) - 1;
                 let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
                 let cbh = self.client.create(cubecl::bytes::Bytes::from_elems(cbs));
                 unsafe {
@@ -517,7 +529,7 @@ impl GpuFlatIndex {
                         count,
                         CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(qh, b * dim),
-                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
+                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / cw)),
                         ArrayArg::from_raw_parts(dtc_sq.clone(), n),
                         ArrayArg::from_raw_parts(f_rescale.clone(), n),
                         ArrayArg::from_raw_parts(cbh, b),
@@ -525,6 +537,9 @@ impl GpuFlatIndex {
                         n as u32,
                         b as u32,
                         dim as u32,
+                        *cpw,
+                        bpc,
+                        mask,
                     );
                 }
             }
@@ -772,12 +787,13 @@ mod tests {
         assert!(a > 0.95, "GPU RaBitQ != CPU estimator ({a:.3}) — kernel bug");
     }
 
-    /// GPU TurboRabit (4-bit) must rank the corpus the same way the CPU `estimate_dist_sq` does — same
-    /// quantizer, same estimator (rotation + per-vector f_rescale + per-query cb_sum). Unit-norm vectors +
-    /// non-multiple-of-32 n stress the padding sentinel; `res.len() == k` is the leak guard.
+    /// GPU TurboRabit must rank the corpus the same way the CPU `estimate_dist_sq` does — same quantizer,
+    /// same estimator (rotation + per-vector f_rescale + per-query cb_sum). Runs **both packings**: 4-bit
+    /// (nibble, 8/u32) and 6-bit (byte, 4/u32). Unit-norm vectors + non-multiple-of-32 n stress the padding
+    /// sentinel; `res.len() == k` is the leak guard.
     #[test]
     fn turborabit_gpu_matches_cpu_estimate() {
-        let (n, dim, k, bits) = (2000usize, 256usize, 10usize, 4usize);
+        let (n, dim, k) = (2000usize, 256usize, 10usize);
         let mut rng = rand::rngs::StdRng::seed_from_u64(5);
         let centers: Vec<Vec<f32>> = (0..20)
             .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
@@ -791,29 +807,31 @@ mod tests {
             })
             .collect();
         let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
-        let index = GpuFlatIndex::build_turborabit(&vecs, ids, bits);
 
-        let quant = TurboRabitQuantizer::fit(&vecs, bits);
-        let codes: Vec<_> = vecs.iter().map(|v| quant.encode(v)).collect();
+        for bits in [4usize, 6usize] {
+            let index = GpuFlatIndex::build_turborabit(&vecs, ids.clone(), bits);
+            let quant = TurboRabitQuantizer::fit(&vecs, bits);
+            let codes: Vec<_> = vecs.iter().map(|v| quant.encode(v)).collect();
 
-        let (nq, mut agree) = (30usize, 0usize);
-        for qi in 0..nq {
-            let q = &vecs[qi * 7 % n];
-            let prep = quant.prepare_query(q);
-            let mut cpu: Vec<(f32, usize)> = codes
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (quant.estimate_dist_sq(&prep, c), i))
-                .collect();
-            cpu.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
-            let res = index.search(q, k);
-            assert_eq!(res.len(), k, "TurboRabit returned {} < k — padded rows leaked", res.len());
-            let got: std::collections::HashSet<usize> =
-                res.into_iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
-            agree += truth.intersection(&got).count();
+            let (nq, mut agree) = (30usize, 0usize);
+            for qi in 0..nq {
+                let q = &vecs[qi * 7 % n];
+                let prep = quant.prepare_query(q);
+                let mut cpu: Vec<(f32, usize)> = codes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (quant.estimate_dist_sq(&prep, c), i))
+                    .collect();
+                cpu.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+                let res = index.search(q, k);
+                assert_eq!(res.len(), k, "TurboRabit-{bits} returned {} < k — padded rows leaked", res.len());
+                let got: std::collections::HashSet<usize> =
+                    res.into_iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                agree += truth.intersection(&got).count();
+            }
+            let a = agree as f64 / (nq * k) as f64;
+            assert!(a > 0.95, "GPU TurboRabit-{bits} != CPU estimator ({a:.3}) — kernel bug");
         }
-        let a = agree as f64 / (nq * k) as f64;
-        assert!(a > 0.95, "GPU TurboRabit != CPU estimator ({a:.3}) — kernel bug");
     }
 }
