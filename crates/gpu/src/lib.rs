@@ -47,6 +47,38 @@ fn scan_sq8(
 }
 
 
+/// Coalesced 1-bit sign scan (Phase 1b). `signs_w`: `[dim][n/32]` u32, 32 sign bits per word along `i`
+/// (so adjacent threads share a word). `query_t`: `[dim][b]` raw. Distance ≈ `⟨q, sign(v−μ)⟩` with
+/// `sign ∈ {−1,+1}` = `2·bit − 1`. Reads ~8× fewer code bytes than SQ8 (1 bit/dim vs 8) — the bandwidth
+/// win. Recall is distribution-dependent: on hostile data (nomic) 1-bit is blind and needs the residual
+/// rerank (1c); on friendly data it holds. This is the packed-scan lever; a LUT is the ALU follow-up.
+#[cube(launch_unchecked)]
+fn scan_sign1(
+    query_t: &Array<f32>,
+    signs_w: &Array<u32>,
+    out: &mut Array<f32>,
+    #[comptime] n: u32,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos < out.len() {
+        let (nn, bb, dd) = (n as usize, b as usize, dim as usize);
+        let (q, i) = (pos / nn, pos % nn);
+        let nw = nn / 32usize;
+        let wi = i / 32usize;
+        let sh = (i % 32usize) as u32;
+        let mut s = 0.0f32;
+        for d in 0..dd {
+            let word = signs_w[d * nw + wi];
+            let bit = (word >> sh) & 1u32;
+            let sign = 2.0f32 * (bit as f32) - 1.0f32;
+            s += query_t[d * bb + q] * sign;
+        }
+        out[pos] = s;
+    }
+}
+
 /// On-device top-k, parallel: `T` workers per query each keep a local top-k over a **disjoint** chunk
 /// of the `n` distances (so no index overlap), writing their partial into their own slice — no shared
 /// memory, no barriers. A cheap merge then reduces the `T*k` partials to the final `k`. Only `b*k`
@@ -69,7 +101,7 @@ fn topk_partial(
         let (nn, tt, kk) = (n as usize, t as usize, k as usize);
         let q = pos / tt;
         let tid = pos % tt;
-        let chunk = (nn + tt - 1) / tt;
+        let chunk = nn.div_ceil(tt);
         let start = tid * chunk;
         let base = pos * kk; // = (q*t + tid)*k
         for j in 0..kk {
@@ -135,29 +167,33 @@ fn topk_merge(
     }
 }
 
-/// A GPU-resident SQ8 flat index. Build once (uploads packed codes); query with a coalesced scan.
+/// Which quantizer's codes sit on the device.
+enum Mode {
+    /// 8-bit scalar, 4 codes/u32; `scale` pre-multiplies the query. ~0.97 recall, no rerank.
+    Sq8 { scale: Vec<f32> },
+    /// 1-bit sign of the mean-centred vector, 32 bits/u32; ~8× less code bandwidth. Recall is
+    /// distribution-dependent (blind on nomic — needs the residual rerank, 1c).
+    Sign1,
+}
+
+/// A GPU-resident flat index. Build once (uploads packed codes); query with a coalesced scan.
 pub struct GpuFlatIndex {
     client: Client,
     corpus_w: cubecl::server::Handle,
-    scale: Vec<f32>,
+    mode: Mode,
     ids: Vec<String>,
     n: usize,
     dim: usize,
 }
 
 impl GpuFlatIndex {
-    /// Build from unit-scale-agnostic vectors + their ids. Fits per-dimension SQ8 (`min`/`scale`),
-    /// quantizes, packs 4 codes/`u32` transposed to `[dim][n/4]`, and uploads to the device.
-    ///
-    /// `n` is padded up to a multiple of 4 (the packing granularity) with zero-code rows that score
-    /// `0` and never win a top-k slot on real data.
+    /// SQ8 index: per-dimension `min`/`scale`, 4 codes/`u32` transposed to `[dim][n/4]`. `n` is padded
+    /// to a multiple of 32 (covers both the 4- and 32-code packings) with zero rows that never win.
     pub fn build(vecs: &[Vec<f32>], ids: Vec<String>) -> Self {
         assert!(!vecs.is_empty(), "empty corpus");
         let dim = vecs[0].len();
-        let n_real = vecs.len();
-        let n = n_real.div_ceil(4) * 4; // pad to multiple of 4
+        let n = vecs.len().div_ceil(32) * 32;
 
-        // per-dim min/scale over the real vectors
         let mut lo = vec![f32::INFINITY; dim];
         let mut hi = vec![f32::NEG_INFINITY; dim];
         for v in vecs {
@@ -168,7 +204,6 @@ impl GpuFlatIndex {
         }
         let scale: Vec<f32> = (0..dim).map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12)).collect();
 
-        // pack: corpus_w[d * (n/4) + i/4], byte (i%4) = code(i, d). padded rows -> code 0.
         let nw = n / 4;
         let mut cw = vec![0u32; dim * nw];
         for (i, v) in vecs.iter().enumerate() {
@@ -180,7 +215,96 @@ impl GpuFlatIndex {
 
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
-        Self { client, corpus_w, scale, ids, n, dim }
+        Self { client, corpus_w, mode: Mode::Sq8 { scale }, ids, n, dim }
+    }
+
+    /// 1-bit sign index (Phase 1b): bit = `v[d] >= mean[d]`, 32 bits/`u32` transposed to `[dim][n/32]`.
+    /// ~8× less code memory than SQ8. Recall is distribution-dependent — high on friendly data, blind on
+    /// nomic (needs the residual rerank, 1c). The bandwidth/crossover lever.
+    pub fn build_sign1(vecs: &[Vec<f32>], ids: Vec<String>) -> Self {
+        assert!(!vecs.is_empty(), "empty corpus");
+        let dim = vecs[0].len();
+        let n = vecs.len().div_ceil(32) * 32;
+
+        let mut mean = vec![0f64; dim];
+        for v in vecs {
+            for d in 0..dim {
+                mean[d] += v[d] as f64;
+            }
+        }
+        let inv = 1.0 / vecs.len() as f64;
+        let mean: Vec<f32> = mean.iter().map(|&m| (m * inv) as f32).collect();
+
+        // pack: signs_w[d * (n/32) + i/32], bit (i%32) = (v[i][d] >= mean[d]). padded rows -> bit 0.
+        let nw = n / 32;
+        let mut sw = vec![0u32; dim * nw];
+        for (i, v) in vecs.iter().enumerate() {
+            for d in 0..dim {
+                if v[d] >= mean[d] {
+                    sw[d * nw + i / 32] |= 1u32 << (i % 32) as u32;
+                }
+            }
+        }
+
+        let client = Rt::client(&Default::default());
+        let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
+        Self { client, corpus_w, mode: Mode::Sign1, ids, n, dim }
+    }
+
+    /// Scan one query chunk on the GPU (mode-specific), returning the `b*n` distances handle.
+    fn scan_chunk(&self, chunk: &[Vec<f32>], b: usize) -> cubecl::server::Handle {
+        let (dim, n) = (self.dim, self.n);
+        let oh = self.client.empty(b * n * core::mem::size_of::<f32>());
+        let total = (b * n) as u32;
+        let threads = 256u32;
+        let count = CubeCount::Static(total.div_ceil(threads), 1, 1);
+        // transpose the query chunk to [dim][b] (pre-scaled for SQ8, raw for Sign1)
+        let mut qt = vec![0f32; dim * b];
+        match &self.mode {
+            Mode::Sq8 { scale } => {
+                for (qi, q) in chunk.iter().enumerate() {
+                    for d in 0..dim {
+                        qt[d * b + qi] = q[d] * scale[d];
+                    }
+                }
+                let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                unsafe {
+                    scan_sq8::launch_unchecked(
+                        &self.client,
+                        count,
+                        CubeDim::new_1d(threads),
+                        ArrayArg::from_raw_parts(qh, b * dim),
+                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
+                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        n as u32,
+                        b as u32,
+                        dim as u32,
+                    );
+                }
+            }
+            Mode::Sign1 => {
+                for (qi, q) in chunk.iter().enumerate() {
+                    for d in 0..dim {
+                        qt[d * b + qi] = q[d];
+                    }
+                }
+                let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
+                unsafe {
+                    scan_sign1::launch_unchecked(
+                        &self.client,
+                        count,
+                        CubeDim::new_1d(threads),
+                        ArrayArg::from_raw_parts(qh, b * dim),
+                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
+                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        n as u32,
+                        b as u32,
+                        dim as u32,
+                    );
+                }
+            }
+        }
+        oh
     }
 
     /// Nearest `k` to a single query (ranked by the SQ8 approximate similarity).
@@ -192,35 +316,12 @@ impl GpuFlatIndex {
 
     /// Nearest `k` for many queries. Scans on the GPU; selects top-`k` per query.
     pub fn search_batch(&self, queries: &[Vec<f32>], k: usize) -> Vec<Vec<SearchResult>> {
-        let (dim, n) = (self.dim, self.n);
+        let n = self.n;
         let mut out_all = Vec::with_capacity(queries.len());
         let batch = 64usize;
         for chunk in queries.chunks(batch) {
             let b = chunk.len();
-            // pre-scale queries by per-dim scale, transposed to [dim][b]
-            let mut qt = vec![0f32; dim * b];
-            for (qi, q) in chunk.iter().enumerate() {
-                for d in 0..dim {
-                    qt[d * b + qi] = q[d] * self.scale[d];
-                }
-            }
-            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
-            let oh = self.client.empty(b * n * core::mem::size_of::<f32>());
-            let total = (b * n) as u32;
-            let threads = 256u32;
-            unsafe {
-                scan_sq8::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(total.div_ceil(threads), 1, 1),
-                    CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(qh, b * dim),
-                    ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
-                    ArrayArg::from_raw_parts(oh.clone(), b * n),
-                    n as u32,
-                    b as u32,
-                    dim as u32,
-                );
-            }
+            let oh = self.scan_chunk(chunk, b);
             // on-device top-k (parallel): b*T-way partial reduction over disjoint chunks, then merge.
             let tw = TOPK_WORKERS as usize;
             let ps = self.client.empty(b * tw * k * core::mem::size_of::<f32>());
@@ -345,5 +446,55 @@ mod tests {
         }
         let recall = hits as f64 / (nq * k) as f64;
         assert!(recall > 0.88, "SQ8 GPU flat recall {recall:.3} too low (kernel bug -> ~0.005)");
+    }
+
+    /// The 1-bit sign kernel is validated against a CPU sign-dot (data-independent — recall vs f32 is a
+    /// separate, distribution-dependent property). GPU and CPU must rank the same corpus the same way.
+    #[test]
+    fn sign1_gpu_matches_cpu_signdot() {
+        let (n, dim, k) = (2000usize, 256usize, 10usize);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+        let centers: Vec<Vec<f32>> = (0..20)
+            .map(|_| (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let c = &centers[i % centers.len()];
+                c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect()
+            })
+            .collect();
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let index = GpuFlatIndex::build_sign1(&vecs, ids);
+
+        let mut mean = vec![0f64; dim];
+        for v in &vecs {
+            for d in 0..dim {
+                mean[d] += v[d] as f64;
+            }
+        }
+        let mean: Vec<f32> = mean.iter().map(|&m| (m / n as f64) as f32).collect();
+
+        let (nq, mut agree) = (30usize, 0usize);
+        for qi in 0..nq {
+            let q = &vecs[qi * 7 % n];
+            let mut cpu: Vec<(f32, usize)> = (0..n)
+                .map(|i| {
+                    let s: f32 = (0..dim)
+                        .map(|d| q[d] * if vecs[i][d] >= mean[d] { 1.0 } else { -1.0 })
+                        .sum();
+                    (s, i)
+                })
+                .collect();
+            cpu.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+            let got: std::collections::HashSet<usize> = index
+                .search(q, k)
+                .into_iter()
+                .map(|r| r.id.parse::<usize>().unwrap())
+                .collect();
+            agree += truth.intersection(&got).count();
+        }
+        let a = agree as f64 / (nq * k) as f64;
+        assert!(a > 0.90, "GPU sign1 != CPU sign-dot ({a:.3}) — kernel bug");
     }
 }

@@ -1,5 +1,5 @@
-//! End-to-end GpuFlatIndex QPS (with on-device top-k) vs corpus size, on real 768-d vectors.
-//! Run: VECS_DIR=<dir with train.bin/test.bin/meta.txt> cargo run -p foxstash-gpu --example bench --release
+//! End-to-end GpuFlatIndex QPS + recall by mode (SQ8 vs 1-bit Sign) vs corpus size, on real 768-d.
+//! Run: VECS_DIR=<dir> cargo run -p foxstash-gpu --example bench --release
 use foxstash_gpu::GpuFlatIndex;
 use std::time::Instant;
 
@@ -16,24 +16,30 @@ fn main() {
         .chunks_exact(dim).map(|r| r.to_vec()).collect();
     let sizes: Vec<usize> = std::env::var("SIZES").unwrap_or("20000,50000,100000,200000".into())
         .split(',').map(|s| s.parse().unwrap()).collect();
-    println!("{:>9} {:>14} {:>10}", "N", "end2end QPS", "recall");
+    println!("{:>9} {:>10} {:>9} {:>11} {:>10}", "N", "SQ8 QPS", "SQ8 rec", "Sign1 QPS", "Sign1 rec");
     for n in sizes {
         let vecs: Vec<Vec<f32>> = train[..n * dim].chunks_exact(dim).map(|r| r.to_vec()).collect();
         let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
-        let idx = GpuFlatIndex::build(&vecs, ids);
-        let _ = idx.search_batch(&qs, k); // warm
-        let t = Instant::now();
-        let res = idx.search_batch(&qs, k);
-        let qps = qs.len() as f64 / t.elapsed().as_secs_f64();
-        // recall vs exact f32
-        let mut hits = 0;
-        for (qi, q) in qs.iter().enumerate() {
-            let mut ex: Vec<(f32, usize)> = (0..n).map(|i| (q.iter().zip(&vecs[i]).map(|(a,b)| a*b).sum::<f32>(), i)).collect();
-            ex.sort_by(|a,b| b.0.total_cmp(&a.0));
-            let truth: std::collections::HashSet<usize> = ex.iter().take(k).map(|&(_,i)| i).collect();
-            let got: std::collections::HashSet<usize> = res[qi].iter().map(|r| r.id.parse().unwrap()).collect();
-            hits += truth.intersection(&got).count();
+        // exact f32 ground truth
+        let mut gt: Vec<std::collections::HashSet<usize>> = Vec::with_capacity(qs.len());
+        for q in &qs {
+            let mut e: Vec<(f32, usize)> = (0..n).map(|i| (q.iter().zip(&vecs[i]).map(|(a,b)| a*b).sum::<f32>(), i)).collect();
+            e.sort_by(|a,b| b.0.total_cmp(&a.0));
+            gt.push(e.iter().take(k).map(|&(_,i)| i).collect());
         }
-        println!("{n:>9} {qps:>14.0} {:>10.4}", hits as f64 / (qs.len()*k) as f64);
+        let bench = |idx: &GpuFlatIndex| -> (f64, f64) {
+            let _ = idx.search_batch(&qs, k);
+            let t = Instant::now();
+            let res = idx.search_batch(&qs, k);
+            let qps = qs.len() as f64 / t.elapsed().as_secs_f64();
+            let hits: usize = res.iter().enumerate().map(|(qi, r)| {
+                let got: std::collections::HashSet<usize> = r.iter().map(|x| x.id.parse().unwrap()).collect();
+                gt[qi].intersection(&got).count()
+            }).sum();
+            (qps, hits as f64 / (qs.len() * k) as f64)
+        };
+        let (sq8_q, sq8_r) = bench(&GpuFlatIndex::build(&vecs, ids.clone()));
+        let (s1_q, s1_r) = bench(&GpuFlatIndex::build_sign1(&vecs, ids));
+        println!("{n:>9} {sq8_q:>10.0} {sq8_r:>9.4} {s1_q:>11.0} {s1_r:>10.4}");
     }
 }
