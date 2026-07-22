@@ -323,21 +323,27 @@ fn topk_partial(
             ps[base + j] = -3.0e38f32;
             pi[base + j] = 0u32;
         }
+        // Threshold-guarded: `minv` = the running k-th-best (the current admission threshold), `minj` its
+        // slot. Most elements fail `d > minv` and reject in O(1); only a *survivor* pays the O(k) re-scan to
+        // find the new min. (The old code did the O(k) min-find on every element — the large-C wall.)
+        // Seed from slot 0 (= −3e38 after the init loop) so the type matches the array reads.
+        let mut minv = ps[base];
+        let mut minj = 0usize;
         for c in 0..chunk {
             let i = start + c;
             if i < nn {
                 let d = dists[q * nn + i];
-                let mut minj = 0usize;
-                let mut minv = ps[base];
-                for j in 1..kk {
-                    if ps[base + j] < minv {
-                        minv = ps[base + j];
-                        minj = j;
-                    }
-                }
                 if d > minv {
                     ps[base + minj] = d;
                     pi[base + minj] = i as u32;
+                    minv = ps[base];
+                    minj = 0usize;
+                    for j in 1..kk {
+                        if ps[base + j] < minv {
+                            minv = ps[base + j];
+                            minj = j;
+                        }
+                    }
                 }
             }
         }
@@ -373,19 +379,22 @@ fn topk_reduce(
         }
         let sbase = (pos / gg) * pp * kk + grp * per * kk; // query block + this worker's span
         let cnt = per * kk;
+        // Same threshold-guard as topk_partial: O(1) reject, O(k) only on a survivor.
+        let mut minv = os[obase];
+        let mut minj = 0usize;
         for c in 0..cnt {
             let d = ps[sbase + c];
-            let mut minj = 0usize;
-            let mut minv = os[obase];
-            for j in 1..kk {
-                if os[obase + j] < minv {
-                    minv = os[obase + j];
-                    minj = j;
-                }
-            }
             if d > minv {
                 os[obase + minj] = d;
                 oi[obase + minj] = pi[sbase + c];
+                minv = os[obase];
+                minj = 0usize;
+                for j in 1..kk {
+                    if os[obase + j] < minv {
+                        minv = os[obase + j];
+                        minj = j;
+                    }
+                }
             }
         }
     }
