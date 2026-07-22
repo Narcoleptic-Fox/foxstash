@@ -179,11 +179,9 @@ fn scan_turborabit_tiled(
 
 /// On-device top-k, parallel: `T` workers per query each keep a local top-k over a **disjoint** chunk
 /// of the `n` distances (so no index overlap), writing their partial into their own slice — no shared
-/// memory, no barriers. A cheap merge then reduces the `T*k` partials to the final `k`. Only `b*k`
-/// comes back, not the `b*n` matrix (Phase 0's download bottleneck), and the heavy scan is now
-/// `b*T`-way parallel instead of `b`-way.
-const TOPK_WORKERS: u32 = 256;
-
+/// memory, no barriers. A multi-level merge tree ([`GpuFlatIndex::topk_pipeline`]) reduces the `T*k`
+/// partials to the final `k`. Only `b*k` comes back, not the `b*n` matrix. `T` is chosen adaptively per
+/// batch size (see `topk_pipeline`) so a single query still fills the GPU.
 #[cube(launch_unchecked)]
 fn topk_partial(
     dists: &Array<f32>,
@@ -226,9 +224,6 @@ fn topk_partial(
         }
     }
 }
-
-/// Number of intermediate groups in the parallel merge tree (256 partials → `G` → 1).
-const MERGE_GROUPS: u32 = 16;
 
 /// Generalized parallel merge: reduce `p` per-query top-k lists to `g` (each of the `b*g` workers merges a
 /// disjoint span of `p/g` input lists — requires `p % g == 0`). Two calls form a reduction tree:
@@ -598,11 +593,8 @@ impl GpuFlatIndex {
     #[doc(hidden)]
     pub fn profile_pipeline(&self, queries: &[Vec<f32>], k: usize, reps: usize) -> (f64, f64, f64) {
         use std::time::Instant;
-        let n = self.n;
         let b = queries.len().min(64);
         let chunk = &queries[..b];
-        let tw = TOPK_WORKERS as usize;
-        let g = MERGE_GROUPS as usize;
         let sync = || cubecl::future::block_on(self.client.sync()).unwrap();
         let (mut t_scan, mut t_topk, mut t_read) = (0.0, 0.0, 0.0);
         for _ in 0..reps {
@@ -611,41 +603,9 @@ impl GpuFlatIndex {
             let oh = self.scan_chunk(chunk, b);
             sync();
             t_scan += t.elapsed().as_secs_f64();
-            // stage 2: top-k (partial + merge tree) over the materialized distances
+            // stage 2: adaptive top-k (partial + multi-level merge tree)
             let t = Instant::now();
-            let ps = self.client.empty(b * tw * k * 4);
-            let pi = self.client.empty(b * tw * k * 4);
-            let ps2 = self.client.empty(b * g * k * 4);
-            let pi2 = self.client.empty(b * g * k * 4);
-            let os = self.client.empty(b * k * 4);
-            let oi = self.client.empty(b * k * 4);
-            let th = 256u32;
-            unsafe {
-                topk_partial::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(((b as u32) * TOPK_WORKERS).div_ceil(th), 1, 1),
-                    CubeDim::new_1d(th),
-                    ArrayArg::from_raw_parts(oh, b * n),
-                    ArrayArg::from_raw_parts(ps.clone(), b * tw * k),
-                    ArrayArg::from_raw_parts(pi.clone(), b * tw * k),
-                    n as u32, b as u32, TOPK_WORKERS, k as u32,
-                );
-                topk_reduce::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(((b as u32) * MERGE_GROUPS).div_ceil(th), 1, 1),
-                    CubeDim::new_1d(th),
-                    ArrayArg::from_raw_parts(ps, b * tw * k), ArrayArg::from_raw_parts(pi, b * tw * k),
-                    ArrayArg::from_raw_parts(ps2.clone(), b * g * k), ArrayArg::from_raw_parts(pi2.clone(), b * g * k),
-                    b as u32, TOPK_WORKERS, MERGE_GROUPS, k as u32,
-                );
-                topk_reduce::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static((b as u32).div_ceil(64), 1, 1), CubeDim::new_1d(64),
-                    ArrayArg::from_raw_parts(ps2, b * g * k), ArrayArg::from_raw_parts(pi2, b * g * k),
-                    ArrayArg::from_raw_parts(os.clone(), b * k), ArrayArg::from_raw_parts(oi.clone(), b * k),
-                    b as u32, MERGE_GROUPS, 1u32, k as u32,
-                );
-            }
+            let (os, oi) = self.topk_pipeline(oh, b, k);
             sync();
             t_topk += t.elapsed().as_secs_f64();
             // stage 3: host readback
@@ -657,68 +617,71 @@ impl GpuFlatIndex {
         (t_scan, t_topk, t_read)
     }
 
+    /// Adaptive on-device top-k over the `b×n` distances in `oh`. Partial workers scale as ~`1/b`, so a
+    /// single query still fills the GPU — the fixed `b·T` model gives only 256 workers at b=1, which the
+    /// profile showed makes the top-k 32% of a single-query search. A multi-level merge tree (factor ~16
+    /// per level) keeps every level parallel down to the tiny serial tail. Returns `(scores, idxs)` [b×k].
+    fn topk_pipeline(&self, oh: cubecl::server::Handle, b: usize, k: usize) -> (cubecl::server::Handle, cubecl::server::Handle) {
+        let n = self.n;
+        let th = 256u32;
+        // per-query partial workers: aim to fill ~16384 total across the batch, clamped and rounded down
+        // to a power of two so `p /= 16` stays exact through the merge tree.
+        let tw = {
+            let t = (16384u32 / b as u32).clamp(64, 16384);
+            1u32 << (31 - t.leading_zeros())
+        };
+        let ps = self.client.empty(b * tw as usize * k * core::mem::size_of::<f32>());
+        let pi = self.client.empty(b * tw as usize * k * core::mem::size_of::<u32>());
+        unsafe {
+            topk_partial::launch_unchecked(
+                &self.client,
+                CubeCount::Static(((b as u32) * tw).div_ceil(th), 1, 1),
+                CubeDim::new_1d(th),
+                ArrayArg::from_raw_parts(oh, b * n),
+                ArrayArg::from_raw_parts(ps.clone(), b * tw as usize * k),
+                ArrayArg::from_raw_parts(pi.clone(), b * tw as usize * k),
+                n as u32,
+                b as u32,
+                tw,
+                k as u32,
+            );
+        }
+        // merge tree: p -> g = max(p/16, 1) until a single list per query remains.
+        let (mut cur_s, mut cur_i, mut p) = (ps, pi, tw);
+        while p > 1 {
+            let g = (p / 16).max(1);
+            let os = self.client.empty(b * g as usize * k * core::mem::size_of::<f32>());
+            let oi = self.client.empty(b * g as usize * k * core::mem::size_of::<u32>());
+            unsafe {
+                topk_reduce::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b as u32) * g).div_ceil(th).max(1), 1, 1),
+                    CubeDim::new_1d(th),
+                    ArrayArg::from_raw_parts(cur_s, b * p as usize * k),
+                    ArrayArg::from_raw_parts(cur_i, b * p as usize * k),
+                    ArrayArg::from_raw_parts(os.clone(), b * g as usize * k),
+                    ArrayArg::from_raw_parts(oi.clone(), b * g as usize * k),
+                    b as u32,
+                    p,
+                    g,
+                    k as u32,
+                );
+            }
+            cur_s = os;
+            cur_i = oi;
+            p = g;
+        }
+        (cur_s, cur_i)
+    }
+
     /// Nearest `k` for many queries. Scans on the GPU; selects top-`k` per query.
     pub fn search_batch(&self, queries: &[Vec<f32>], k: usize) -> Vec<Vec<SearchResult>> {
-        let n = self.n;
         let mut out_all = Vec::with_capacity(queries.len());
         let batch = 64usize;
         for chunk in queries.chunks(batch) {
             let b = chunk.len();
             let oh = self.scan_chunk(chunk, b);
-            // on-device top-k: b*T disjoint partials, then a parallel merge tree (T→G→1) instead of a
-            // single b-thread serial merge over all T*k partials.
-            let tw = TOPK_WORKERS as usize;
-            let g = MERGE_GROUPS as usize;
-            let ps = self.client.empty(b * tw * k * core::mem::size_of::<f32>());
-            let pi = self.client.empty(b * tw * k * core::mem::size_of::<u32>());
-            let ps2 = self.client.empty(b * g * k * core::mem::size_of::<f32>());
-            let pi2 = self.client.empty(b * g * k * core::mem::size_of::<u32>());
-            let os = self.client.empty(b * k * core::mem::size_of::<f32>());
-            let oi = self.client.empty(b * k * core::mem::size_of::<u32>());
-            let threads2 = 256u32;
-            let nthreads = (b as u32) * TOPK_WORKERS;
-            unsafe {
-                topk_partial::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(nthreads.div_ceil(threads2), 1, 1),
-                    CubeDim::new_1d(threads2),
-                    ArrayArg::from_raw_parts(oh, b * n),
-                    ArrayArg::from_raw_parts(ps.clone(), b * tw * k),
-                    ArrayArg::from_raw_parts(pi.clone(), b * tw * k),
-                    n as u32,
-                    b as u32,
-                    TOPK_WORKERS,
-                    k as u32,
-                );
-                // stage 2: T -> G (b*G workers, each merges T/G partials)
-                topk_reduce::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(((b as u32) * MERGE_GROUPS).div_ceil(threads2), 1, 1),
-                    CubeDim::new_1d(threads2),
-                    ArrayArg::from_raw_parts(ps, b * tw * k),
-                    ArrayArg::from_raw_parts(pi, b * tw * k),
-                    ArrayArg::from_raw_parts(ps2.clone(), b * g * k),
-                    ArrayArg::from_raw_parts(pi2.clone(), b * g * k),
-                    b as u32,
-                    TOPK_WORKERS,
-                    MERGE_GROUPS,
-                    k as u32,
-                );
-                // stage 3: G -> 1 (b workers)
-                topk_reduce::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static((b as u32).div_ceil(64), 1, 1),
-                    CubeDim::new_1d(64),
-                    ArrayArg::from_raw_parts(ps2, b * g * k),
-                    ArrayArg::from_raw_parts(pi2, b * g * k),
-                    ArrayArg::from_raw_parts(os.clone(), b * k),
-                    ArrayArg::from_raw_parts(oi.clone(), b * k),
-                    b as u32,
-                    MERGE_GROUPS,
-                    1u32,
-                    k as u32,
-                );
-            }
+            let (os, oi) = self.topk_pipeline(oh, b, k);
             let sb = self.client.read_one(os).unwrap();
             let ib = self.client.read_one(oi).unwrap();
             let scores: &[f32] = bytemuck::cast_slice(&sb);
