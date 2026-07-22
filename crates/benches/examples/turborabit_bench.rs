@@ -46,6 +46,11 @@ fn main() {
         "sq8" => (Storage::SQ8, 3, 2),
         "turborabit4" => (Storage::TurboRabit, 4, 2),
         "turborabit3" => (Storage::TurboRabit, 3, 2),
+        "warren" => (Storage::Warren, 4, 2),
+        // TurboVec's core algorithm: plain data-oblivious TurboQuant, multi-bit, no RaBitQ geometry.
+        // Head-to-head vs our TurboRabit (Extended RaBitQ) at matched bits on hostile OOD data.
+        "turboquant4" => (Storage::TurboQuant, 3, 4),
+        "turboquant2" => (Storage::TurboQuant, 3, 2),
         "lvq4x8" => (Storage::Lvq4x8, 3, 2),
         other => panic!("unsupported STORAGE {other}"),
     };
