@@ -354,8 +354,7 @@ fn topk_partial(
         let (nn, tt, kk) = (n as usize, t as usize, k as usize);
         let q = pos / tt;
         let tid = pos % tt;
-        let chunk = nn.div_ceil(tt);
-        let start = tid * chunk;
+        let steps = nn.div_ceil(tt);
         let base = pos * kk; // = (q*t + tid)*k
         for j in 0..kk {
             ps[base + j] = -3.0e38f32;
@@ -364,11 +363,13 @@ fn topk_partial(
         // Threshold-guarded: `minv` = the running k-th-best (the current admission threshold), `minj` its
         // slot. Most elements fail `d > minv` and reject in O(1); only a *survivor* pays the O(k) re-scan to
         // find the new min. (The old code did the O(k) min-find on every element — the large-C wall.)
+        // Worker `tid` walks the **strided** residue class `i = tid, tid+T, …` (a disjoint cover, so still
+        // exact) — adjacent workers read adjacent distances = coalesced, where contiguous chunks were not.
         // Seed from slot 0 (= −3e38 after the init loop) so the type matches the array reads.
         let mut minv = ps[base];
         let mut minj = 0usize;
-        for c in 0..chunk {
-            let i = start + c;
+        for c in 0..steps {
+            let i = tid + c * tt;
             if i < nn {
                 let d = dists[q * nn + i];
                 if d > minv {
