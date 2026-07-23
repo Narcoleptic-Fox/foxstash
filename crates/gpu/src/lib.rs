@@ -503,7 +503,9 @@ impl GpuFlatIndex {
                 hi[d] = hi[d].max(v[d]);
             }
         }
-        let scale: Vec<f32> = (0..dim).map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12)).collect();
+        let scale: Vec<f32> = (0..dim)
+            .map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12))
+            .collect();
 
         let nw = n / 4;
         let mut cw = vec![0u32; dim * nw];
@@ -516,7 +518,15 @@ impl GpuFlatIndex {
 
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
-        Self { client, corpus_w, mode: Mode::Sq8 { scale }, ids, n, dim, rerank_f32: None }
+        Self {
+            client,
+            corpus_w,
+            mode: Mode::Sq8 { scale },
+            ids,
+            n,
+            dim,
+            rerank_f32: None,
+        }
     }
 
     /// 1-bit sign index (Phase 1b): bit = `v[d] >= mean[d]`, 32 bits/`u32` transposed to `[dim][n/32]`.
@@ -549,7 +559,15 @@ impl GpuFlatIndex {
 
         let client = Rt::client(&Default::default());
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
-        Self { client, corpus_w, mode: Mode::Sign1, ids, n, dim, rerank_f32: None }
+        Self {
+            client,
+            corpus_w,
+            mode: Mode::Sign1,
+            ids,
+            n,
+            dim,
+            rerank_f32: None,
+        }
     }
 
     /// Calibrated 1-bit RaBitQ index (the real Phase 1b). Fits a `RaBitQuantizer` (centroid + orthonormal
@@ -591,7 +609,11 @@ impl GpuFlatIndex {
         Self {
             client,
             corpus_w,
-            mode: Mode::RaBitQ { quant: Box::new(quant), dtc_sq, est_factor },
+            mode: Mode::RaBitQ {
+                quant: Box::new(quant),
+                dtc_sq,
+                est_factor,
+            },
             ids,
             n,
             dim,
@@ -611,7 +633,11 @@ impl GpuFlatIndex {
         let quant = TurboRabitQuantizer::fit(vecs, total_bits);
         // Nibble-pack when the codes fit 4 bits (8/u32); otherwise byte-pack (4/u32). n is a multiple of
         // 32, so both n/8 and n/4 are exact.
-        let (cpw, bpc) = if total_bits <= 4 { (8usize, 4u32) } else { (4usize, 8u32) };
+        let (cpw, bpc) = if total_bits <= 4 {
+            (8usize, 4u32)
+        } else {
+            (4usize, 8u32)
+        };
         let nw = n / cpw;
         let mut cw = vec![0u32; dim * nw];
         // Padded rows must lose: sentinel dtc_sq=3e38 + f_rescale=0 ⇒ score −3e38 (see build_rabitq).
@@ -712,7 +738,11 @@ impl GpuFlatIndex {
                     );
                 }
             }
-            Mode::RaBitQ { quant, dtc_sq, est_factor } => {
+            Mode::RaBitQ {
+                quant,
+                dtc_sq,
+                est_factor,
+            } => {
                 // Rotate each query into RaBitQ space on the CPU (rq = R·(q−c)); transpose rq to [dim][b].
                 for (qi, q) in chunk.iter().enumerate() {
                     let prep = quant.prepare_query(q);
@@ -738,7 +768,14 @@ impl GpuFlatIndex {
                     );
                 }
             }
-            Mode::TurboRabit { quant, dtc_sq, f_rescale, cpw, r_w, colsum_r } => {
+            Mode::TurboRabit {
+                quant,
+                dtc_sq,
+                f_rescale,
+                cpw,
+                r_w,
+                colsum_r,
+            } => {
                 // Centre each query on the CPU (O(dim), cheap) and fold cb_sum via colsum_r (also O(dim));
                 // the expensive R·(q−c) rotation is done on the GPU (rotate_queries), not per-query on CPU.
                 let cb = -(((1u32 << quant.total_bits()) - 1) as f32) / 2.0;
@@ -757,7 +794,9 @@ impl GpuFlatIndex {
                 let cw = *cpw as usize;
                 let bpc = 32u32 / cpw;
                 let mask = (1u32 << bpc) - 1;
-                let cenh = self.client.create(cubecl::bytes::Bytes::from_elems(centered));
+                let cenh = self
+                    .client
+                    .create(cubecl::bytes::Bytes::from_elems(centered));
                 let cbh = self.client.create(cubecl::bytes::Bytes::from_elems(cbs));
                 // GPU rotation: centered [b][dim] → rq_t [dim][b].
                 let rqth = self.client.empty(dim * b * core::mem::size_of::<f32>());
@@ -838,7 +877,12 @@ impl GpuFlatIndex {
     /// single query still fills the GPU — the fixed `b·T` model gives only 256 workers at b=1, which the
     /// profile showed makes the top-k 32% of a single-query search. A multi-level merge tree (factor ~16
     /// per level) keeps every level parallel down to the tiny serial tail. Returns `(scores, idxs)` [b×k].
-    fn topk_pipeline(&self, oh: cubecl::server::Handle, b: usize, k: usize) -> (cubecl::server::Handle, cubecl::server::Handle) {
+    fn topk_pipeline(
+        &self,
+        oh: cubecl::server::Handle,
+        b: usize,
+        k: usize,
+    ) -> (cubecl::server::Handle, cubecl::server::Handle) {
         let n = self.n;
         let th = 256u32;
         // per-query partial workers: aim to fill ~16384 total across the batch, clamped and rounded down
@@ -847,8 +891,12 @@ impl GpuFlatIndex {
             let t = (16384u32 / b as u32).clamp(64, 16384);
             1u32 << (31 - t.leading_zeros())
         };
-        let ps = self.client.empty(b * tw as usize * k * core::mem::size_of::<f32>());
-        let pi = self.client.empty(b * tw as usize * k * core::mem::size_of::<u32>());
+        let ps = self
+            .client
+            .empty(b * tw as usize * k * core::mem::size_of::<f32>());
+        let pi = self
+            .client
+            .empty(b * tw as usize * k * core::mem::size_of::<u32>());
         unsafe {
             topk_partial::launch_unchecked(
                 &self.client,
@@ -867,8 +915,12 @@ impl GpuFlatIndex {
         let (mut cur_s, mut cur_i, mut p) = (ps, pi, tw);
         while p > 1 {
             let g = (p / 16).max(1);
-            let os = self.client.empty(b * g as usize * k * core::mem::size_of::<f32>());
-            let oi = self.client.empty(b * g as usize * k * core::mem::size_of::<u32>());
+            let os = self
+                .client
+                .empty(b * g as usize * k * core::mem::size_of::<f32>());
+            let oi = self
+                .client
+                .empty(b * g as usize * k * core::mem::size_of::<u32>());
             unsafe {
                 topk_reduce::launch_unchecked(
                     &self.client,
@@ -904,7 +956,9 @@ impl GpuFlatIndex {
             let scores: &[f32] = bytemuck::cast_slice(&sb);
             let idxs: &[u32] = bytemuck::cast_slice(&ib);
             for qi in 0..b {
-                out_all.push(self.assemble(&scores[qi * k..(qi + 1) * k], &idxs[qi * k..(qi + 1) * k]));
+                out_all.push(
+                    self.assemble(&scores[qi * k..(qi + 1) * k], &idxs[qi * k..(qi + 1) * k]),
+                );
             }
         }
         out_all
@@ -1019,8 +1073,16 @@ impl GpuFlatIndex {
     /// dot-rerank → cheap CPU top-`k`. Requires [`Self::with_gpu_rerank`]. Same result as
     /// [`Self::search_batch_reranked`] (CPU) but the `O(C·dim)` rerank runs in parallel — this is what
     /// uncaps the CPU-rerank ceiling, fully for SQ8 (no query rotation).
-    pub fn search_batch_reranked_gpu(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
-        let corpus = self.rerank_f32.as_ref().expect("call with_gpu_rerank() first");
+    pub fn search_batch_reranked_gpu(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+    ) -> Vec<Vec<SearchResult>> {
+        let corpus = self
+            .rerank_f32
+            .as_ref()
+            .expect("call with_gpu_rerank() first");
         let (dim, n) = (self.dim, self.n);
         let n_real = self.ids.len();
         let mut out_all = Vec::with_capacity(queries.len());
@@ -1034,7 +1096,9 @@ impl GpuFlatIndex {
                 qf[qi * dim..qi * dim + dim].copy_from_slice(q);
             }
             let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qf));
-            let outh = self.client.empty(b * rerank_c * core::mem::size_of::<f32>());
+            let outh = self
+                .client
+                .empty(b * rerank_c * core::mem::size_of::<f32>());
             let threads = 256u32;
             let total = (b * rerank_c) as u32;
             unsafe {
@@ -1058,7 +1122,12 @@ impl GpuFlatIndex {
             let idxs: &[u32] = bytemuck::cast_slice(&ib);
             for qi in 0..b {
                 let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
-                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .map(|ci| {
+                        (
+                            scores[qi * rerank_c + ci],
+                            idxs[qi * rerank_c + ci] as usize,
+                        )
+                    })
                     .filter(|&(s, i)| i < n_real && s > -3.0e37)
                     .collect();
                 pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -1082,9 +1151,18 @@ impl GpuFlatIndex {
     /// Instrumentation: time the reranked pipeline's stages — coarse (scan + top-C) / rerank kernel /
     /// readback+CPU-topk — with GPU syncs between them. `#[doc(hidden)]`. Returns `(coarse, rerank, read)` s.
     #[doc(hidden)]
-    pub fn profile_rerank(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize, reps: usize) -> (f64, f64, f64) {
+    pub fn profile_rerank(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+        reps: usize,
+    ) -> (f64, f64, f64) {
         use std::time::Instant;
-        let corpus = self.rerank_f32.as_ref().expect("call with_gpu_rerank() first");
+        let corpus = self
+            .rerank_f32
+            .as_ref()
+            .expect("call with_gpu_rerank() first");
         let (dim, n) = (self.dim, self.n);
         let n_real = self.ids.len();
         let b = queries.len().min(64);
@@ -1115,7 +1193,10 @@ impl GpuFlatIndex {
                     ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
                     ArrayArg::from_raw_parts(corpus.clone(), n * dim),
                     ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
-                    b as u32, dim as u32, rerank_c as u32, n_real as u32,
+                    b as u32,
+                    dim as u32,
+                    rerank_c as u32,
+                    n_real as u32,
                 );
             }
             sync();
@@ -1128,7 +1209,12 @@ impl GpuFlatIndex {
             let idxs: &[u32] = bytemuck::cast_slice(&ib);
             for qi in 0..b {
                 let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
-                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .map(|ci| {
+                        (
+                            scores[qi * rerank_c + ci],
+                            idxs[qi * rerank_c + ci] as usize,
+                        )
+                    })
                     .filter(|&(s, i)| i < n_real && s > -3.0e37)
                     .collect();
                 pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -1219,7 +1305,10 @@ impl WarrenRerankIndex {
     /// ∈ 1..=4 (Warren is the 4-bit-walk mode). The residual quantizer is refit deterministically, so it
     /// matches the codes the inner scan was built with.
     pub fn build(vecs: &[Vec<f32>], ids: Vec<String>, bits: usize) -> Self {
-        assert!((1..=4).contains(&bits), "Warren bits must be in 1..=4, got {bits}");
+        assert!(
+            (1..=4).contains(&bits),
+            "Warren bits must be in 1..=4, got {bits}"
+        );
         let inner = GpuFlatIndex::build_turborabit(vecs, ids, bits);
         let quant = TurboRabitQuantizer::fit(vecs, bits);
         let warren_rc = quant.rotate(quant.centroid());
@@ -1244,7 +1333,11 @@ impl WarrenRerankIndex {
             let r_true = quant.rotate(&centred);
             let e: Vec<f32> = r_true.iter().zip(&r_recon).map(|(a, b)| a - b).collect();
             let (lo1, step1, c1) = warren_quant(&e);
-            let e2: Vec<f32> = e.iter().zip(&c1).map(|(&x, &c)| x - (lo1 + c as f32 * step1)).collect();
+            let e2: Vec<f32> = e
+                .iter()
+                .zip(&c1)
+                .map(|(&x, &c)| x - (lo1 + c as f32 * step1))
+                .collect();
             let (lo2, step2, c2) = warren_quant(&e2);
 
             // pack residual codes [dim][n/4] (byte per code) and the folded per-vector scalars for the GPU.
@@ -1253,15 +1346,34 @@ impl WarrenRerankIndex {
                 c2_w[d * nwb + i / 4] |= (c2[d] as u32) << (8 * (i % 4) as u32);
             }
             let l = code.dtc_sq.sqrt();
-            let gnorm = code.codes.iter().map(|&u| { let g = u as f32 + cb; g * g }).sum::<f32>().sqrt();
-            let scale = if gnorm > 0.0 && l > f32::EPSILON { l / gnorm } else { 0.0 };
+            let gnorm = code
+                .codes
+                .iter()
+                .map(|&u| {
+                    let g = u as f32 + cb;
+                    g * g
+                })
+                .sum::<f32>()
+                .sqrt();
+            let scale = if gnorm > 0.0 && l > f32::EPSILON {
+                l / gnorm
+            } else {
+                0.0
+            };
             g_scale[i] = scale;
             g_bias[i] = scale * cb + lo1 + lo2;
             g_step1[i] = step1;
             g_step2[i] = step2;
 
             codes.push(code);
-            res.push(WarrenRes { lo1, step1, lo2, step2, c1, c2 });
+            res.push(WarrenRes {
+                lo1,
+                step1,
+                lo2,
+                step2,
+                c1,
+                c2,
+            });
         }
 
         let up = |v: Vec<u32>| inner.client.create(cubecl::bytes::Bytes::from_elems(v));
@@ -1282,7 +1394,12 @@ impl WarrenRerankIndex {
     }
 
     /// Two-stage search: GPU 4-bit scan → top-`rerank_c` → **8-bit residual rerank** → top-`k`.
-    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+    pub fn search_batch(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+    ) -> Vec<Vec<SearchResult>> {
         let ids = self.inner.ids();
         let cands = self.inner.coarse_candidates(queries, rerank_c);
         cands
@@ -1291,9 +1408,17 @@ impl WarrenRerankIndex {
             .map(|(cand, q)| {
                 // R·q = rq + R·c; qc = ⟨q,c⟩ (a per-query constant, kept so the score is the true dot).
                 let prep = self.quant.prepare_query(q);
-                let rq_full: Vec<f32> =
-                    prep.rq().iter().zip(&self.warren_rc).map(|(a, b)| a + b).collect();
-                let qc: f32 = q.iter().zip(self.quant.centroid()).map(|(a, b)| a * b).sum();
+                let rq_full: Vec<f32> = prep
+                    .rq()
+                    .iter()
+                    .zip(&self.warren_rc)
+                    .map(|(a, b)| a + b)
+                    .collect();
+                let qc: f32 = q
+                    .iter()
+                    .zip(self.quant.centroid())
+                    .map(|(a, b)| a * b)
+                    .sum();
                 let mut scored: Vec<(f32, usize)> = cand
                     .into_iter()
                     .map(|i| {
@@ -1332,7 +1457,12 @@ impl WarrenRerankIndex {
     /// `rerank_warren` kernel recomputes the residual-refined dot on device → a cheap CPU top-`k` over the
     /// `rerank_c` refined scores. Same result as [`search_batch`](Self::search_batch) (which reranks on the
     /// CPU) but the `O(C·dim)` work runs in parallel — this is what uncaps the ~1000-QPS CPU-rerank ceiling.
-    pub fn search_batch_gpu(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+    pub fn search_batch_gpu(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+    ) -> Vec<Vec<SearchResult>> {
         let ids = self.inner.ids();
         let (dim, n) = (self.inner.dim, self.inner.n);
         let n_real = ids.len();
@@ -1411,7 +1541,12 @@ impl WarrenRerankIndex {
             let idxs: &[u32] = bytemuck::cast_slice(&ib);
             for qi in 0..b {
                 let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
-                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .map(|ci| {
+                        (
+                            scores[qi * rerank_c + ci],
+                            idxs[qi * rerank_c + ci] as usize,
+                        )
+                    })
                     .filter(|&(s, i)| i < n_real && s > -3.0e37)
                     .collect();
                 pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -1492,7 +1627,7 @@ fn kmeans(vecs: &[Vec<f32>], nlist: usize, iters: usize) -> (Vec<Vec<f32>>, Vec<
 /// time scan only the `nprobe` nearest cells instead of all `n`, so the scan is `~n·nprobe/nlist` distances
 /// — **sub-linear in n**, where the flat scan is O(n). The corpus is **reordered by cell** and **SQ8-coded
 /// transposed `[dim][n/4]`**, so a cell's vectors are contiguous and the per-cell scan is *coalesced* (the
-/// [`ivf_scan_sq8`] kernel) — 4× less data than an f32 gather and warp-coalesced, the two things that make
+/// `ivf_scan_sq8` kernel) — 4× less data than an f32 gather and warp-coalesced, the two things that make
 /// IVF pay. Centroid search is on the CPU (`nlist` small). Candidates are the ~0.97-recall SQ8 estimate
 /// within the probed cells; recall vs exact rises with `nprobe` (cell coverage) toward SQ8's ceiling.
 pub struct GpuIvfIndex {
@@ -1547,7 +1682,9 @@ impl GpuIvfIndex {
                 hi[d] = hi[d].max(v[d]);
             }
         }
-        let scale: Vec<f32> = (0..dim).map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12)).collect();
+        let scale: Vec<f32> = (0..dim)
+            .map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12))
+            .collect();
         let nw = n / 4;
         let mut cw = vec![0u32; dim * nw];
         for (newi, &orig) in order.iter().enumerate() {
@@ -1560,12 +1697,28 @@ impl GpuIvfIndex {
 
         let client = Rt::client(&Default::default());
         let codes_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
-        Self { client, codes_w, scale, centroids, cell_offsets, ids, max_cell, n, n_real, dim }
+        Self {
+            client,
+            codes_w,
+            scale,
+            centroids,
+            cell_offsets,
+            ids,
+            max_cell,
+            n,
+            n_real,
+            dim,
+        }
     }
 
     /// Nearest `k` per query, probing the `nprobe` nearest cells. Higher `nprobe` → more cell coverage →
     /// recall rises toward SQ8's flat-scan ceiling (which `nprobe = nlist` reproduces exactly).
-    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, nprobe: usize) -> Vec<Vec<SearchResult>> {
+    pub fn search_batch(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        nprobe: usize,
+    ) -> Vec<Vec<SearchResult>> {
         let (n, dim) = (self.n, self.dim);
         let nprobe = nprobe.min(self.centroids.len());
         let max_cand = (nprobe * self.max_cell.max(1)).max(1); // fixed candidate width (padded to n sentinel)
@@ -1584,7 +1737,12 @@ impl GpuIvfIndex {
                     .centroids
                     .iter()
                     .enumerate()
-                    .map(|(ci, c)| (q.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(), ci))
+                    .map(|(ci, c)| {
+                        (
+                            q.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(),
+                            ci,
+                        )
+                    })
                     .collect();
                 cd.sort_by(|a, b| a.0.total_cmp(&b.0));
                 // fill candidates cell-by-cell with each cell's contiguous reordered-index span (coalesced).
@@ -1597,8 +1755,12 @@ impl GpuIvfIndex {
                 }
             }
             let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
-            let ch = self.client.create(cubecl::bytes::Bytes::from_elems(cand.clone()));
-            let outh = self.client.empty(b * max_cand * core::mem::size_of::<f32>());
+            let ch = self
+                .client
+                .create(cubecl::bytes::Bytes::from_elems(cand.clone()));
+            let outh = self
+                .client
+                .empty(b * max_cand * core::mem::size_of::<f32>());
             let threads = 256u32;
             unsafe {
                 ivf_scan_sq8::launch_unchecked(
@@ -1667,7 +1829,11 @@ fn sign_projection(dim: usize, rdim: usize) -> Vec<f32> {
     let mut p = vec![0f32; dim * rdim];
     for d in 0..dim {
         for r in 0..rdim {
-            p[d * rdim + r] = if splitmix(((d as u64) << 20) ^ r as u64) & 1 == 0 { s } else { -s };
+            p[d * rdim + r] = if splitmix(((d as u64) << 20) ^ r as u64) & 1 == 0 {
+                s
+            } else {
+                -s
+            };
         }
     }
     p
@@ -1713,13 +1879,28 @@ impl LeanVecIndex {
             f[i * dim..i * dim + dim].copy_from_slice(v);
         }
         let full_f32 = inner.client.create(cubecl::bytes::Bytes::from_elems(f));
-        Self { inner, full_f32, proj, dim, rdim, n_real }
+        Self {
+            inner,
+            full_f32,
+            proj,
+            dim,
+            rdim,
+            n_real,
+        }
     }
 
     /// Nearest `k`: reduced-dim coarse scan → top-`rerank_c` → full-dim f32 rerank → top-`k`.
-    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+    pub fn search_batch(
+        &self,
+        queries: &[Vec<f32>],
+        k: usize,
+        rerank_c: usize,
+    ) -> Vec<Vec<SearchResult>> {
         let (dim, n_real) = (self.dim, self.n_real);
-        let rq: Vec<Vec<f32>> = queries.iter().map(|q| project(q, &self.proj, self.rdim)).collect();
+        let rq: Vec<Vec<f32>> = queries
+            .iter()
+            .map(|q| project(q, &self.proj, self.rdim))
+            .collect();
         let cands = self.inner.coarse_candidates(&rq, rerank_c); // reduced-dim top-C indices
         let ids = self.inner.ids();
         let client = &self.inner.client;
@@ -1809,7 +1990,10 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let c = &centers[i % centers.len()];
-                let mut v: Vec<f32> = c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect();
+                let mut v: Vec<f32> = c
+                    .iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5)
+                    .collect();
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 v.iter_mut().for_each(|x| *x /= norm + 1e-9);
                 v
@@ -1837,7 +2021,10 @@ mod tests {
             hits += truth.intersection(&got).count();
         }
         let recall = hits as f64 / (nq * k) as f64;
-        assert!(recall > 0.88, "SQ8 GPU flat recall {recall:.3} too low (kernel bug -> ~0.005)");
+        assert!(
+            recall > 0.88,
+            "SQ8 GPU flat recall {recall:.3} too low (kernel bug -> ~0.005)"
+        );
     }
 
     /// The 1-bit sign kernel is validated against a CPU sign-dot (data-independent — recall vs f32 is a
@@ -1852,7 +2039,9 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let c = &centers[i % centers.len()];
-                c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect()
+                c.iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5)
+                    .collect()
             })
             .collect();
         let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
@@ -1878,7 +2067,8 @@ mod tests {
                 })
                 .collect();
             cpu.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+            let truth: std::collections::HashSet<usize> =
+                cpu.iter().take(k).map(|&(_, i)| i).collect();
             let got: std::collections::HashSet<usize> = index
                 .search(q, k)
                 .into_iter()
@@ -1906,7 +2096,10 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let c = &centers[i % centers.len()];
-                let v: Vec<f32> = c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect();
+                let v: Vec<f32> = c
+                    .iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5)
+                    .collect();
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 v.iter().map(|x| x / (norm + 1e-9)).collect()
             })
@@ -1928,15 +2121,26 @@ mod tests {
                 .map(|(i, c)| (quant.estimate_dist_sq(&prep, c), i))
                 .collect();
             cpu.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+            let truth: std::collections::HashSet<usize> =
+                cpu.iter().take(k).map(|&(_, i)| i).collect();
             let res = index.search(q, k);
-            assert_eq!(res.len(), k, "RaBitQ returned {} < k — padded rows leaked into top-k", res.len());
-            let got: std::collections::HashSet<usize> =
-                res.into_iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+            assert_eq!(
+                res.len(),
+                k,
+                "RaBitQ returned {} < k — padded rows leaked into top-k",
+                res.len()
+            );
+            let got: std::collections::HashSet<usize> = res
+                .into_iter()
+                .map(|r| r.id.parse::<usize>().unwrap())
+                .collect();
             agree += truth.intersection(&got).count();
         }
         let a = agree as f64 / (nq * k) as f64;
-        assert!(a > 0.95, "GPU RaBitQ != CPU estimator ({a:.3}) — kernel bug");
+        assert!(
+            a > 0.95,
+            "GPU RaBitQ != CPU estimator ({a:.3}) — kernel bug"
+        );
     }
 
     /// GPU TurboRabit must rank the corpus the same way the CPU `estimate_dist_sq` does — same quantizer,
@@ -1953,7 +2157,10 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let c = &centers[i % centers.len()];
-                let v: Vec<f32> = c.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5).collect();
+                let v: Vec<f32> = c
+                    .iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.5)
+                    .collect();
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 v.iter().map(|x| x / (norm + 1e-9)).collect()
             })
@@ -1975,15 +2182,26 @@ mod tests {
                     .map(|(i, c)| (quant.estimate_dist_sq(&prep, c), i))
                     .collect();
                 cpu.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let truth: std::collections::HashSet<usize> = cpu.iter().take(k).map(|&(_, i)| i).collect();
+                let truth: std::collections::HashSet<usize> =
+                    cpu.iter().take(k).map(|&(_, i)| i).collect();
                 let res = index.search(q, k);
-                assert_eq!(res.len(), k, "TurboRabit-{bits} returned {} < k — padded rows leaked", res.len());
-                let got: std::collections::HashSet<usize> =
-                    res.into_iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                assert_eq!(
+                    res.len(),
+                    k,
+                    "TurboRabit-{bits} returned {} < k — padded rows leaked",
+                    res.len()
+                );
+                let got: std::collections::HashSet<usize> = res
+                    .into_iter()
+                    .map(|r| r.id.parse::<usize>().unwrap())
+                    .collect();
                 agree += truth.intersection(&got).count();
             }
             let a = agree as f64 / (nq * k) as f64;
-            assert!(a > 0.95, "GPU TurboRabit-{bits} != CPU estimator ({a:.3}) — kernel bug");
+            assert!(
+                a > 0.95,
+                "GPU TurboRabit-{bits} != CPU estimator ({a:.3}) — kernel bug"
+            );
         }
     }
 
@@ -1999,7 +2217,10 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let ce = &centers[i % centers.len()];
-                let v: Vec<f32> = ce.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8).collect();
+                let v: Vec<f32> = ce
+                    .iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8)
+                    .collect();
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 v.iter().map(|x| x / (norm + 1e-9)).collect()
             })
@@ -2015,9 +2236,12 @@ mod tests {
                     .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
                     .collect();
                 exact.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let truth: std::collections::HashSet<usize> = exact.iter().take(k).map(|&(_, i)| i).collect();
-                let got: std::collections::HashSet<usize> =
-                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                let truth: std::collections::HashSet<usize> =
+                    exact.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> = res[qi]
+                    .iter()
+                    .map(|r| r.id.parse::<usize>().unwrap())
+                    .collect();
                 hits += truth.intersection(&got).count();
             }
             hits as f64 / (queries.len() * k) as f64
@@ -2054,7 +2278,10 @@ mod tests {
         let vecs: Vec<Vec<f32>> = (0..n)
             .map(|i| {
                 let ce = &centers[i % centers.len()];
-                let v: Vec<f32> = ce.iter().map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8).collect();
+                let v: Vec<f32> = ce
+                    .iter()
+                    .map(|&x| x + (rng.random::<f32>() - 0.5) * 0.8)
+                    .collect();
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 v.iter().map(|x| x / (norm + 1e-9)).collect()
             })
@@ -2071,9 +2298,12 @@ mod tests {
                     .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
                     .collect();
                 exact.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let truth: std::collections::HashSet<usize> = exact.iter().take(k).map(|&(_, i)| i).collect();
-                let got: std::collections::HashSet<usize> =
-                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                let truth: std::collections::HashSet<usize> =
+                    exact.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> = res[qi]
+                    .iter()
+                    .map(|r| r.id.parse::<usize>().unwrap())
+                    .collect();
                 hits += truth.intersection(&got).count();
             }
             hits as f64 / (queries.len() * k) as f64
@@ -2098,16 +2328,22 @@ mod tests {
                     .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
                     .collect();
                 ex.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let truth: std::collections::HashSet<usize> = ex.iter().take(k).map(|&(_, i)| i).collect();
-                let got: std::collections::HashSet<usize> =
-                    res[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+                let truth: std::collections::HashSet<usize> =
+                    ex.iter().take(k).map(|&(_, i)| i).collect();
+                let got: std::collections::HashSet<usize> = res[qi]
+                    .iter()
+                    .map(|r| r.id.parse::<usize>().unwrap())
+                    .collect();
                 hits += truth.intersection(&got).count();
             }
             hits as f64 / (queries.len() * k) as f64
         };
         let lo = recall_ivf(1);
         let hi = recall_ivf(16);
-        assert!(hi >= lo && hi > 0.9, "IVF recall should rise with nprobe: p1 {lo:.3} -> p16 {hi:.3}");
+        assert!(
+            hi >= lo && hi > 0.9,
+            "IVF recall should rise with nprobe: p1 {lo:.3} -> p16 {hi:.3}"
+        );
 
         // LeanVec: reduced-dim coarse scan + full-dim rerank should recover high recall.
         let lv = LeanVecIndex::build(&vecs, (0..n).map(|i| i.to_string()).collect(), dim / 2);
@@ -2118,15 +2354,21 @@ mod tests {
                 .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
                 .collect();
             ex.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let truth: std::collections::HashSet<usize> = ex.iter().take(k).map(|&(_, i)| i).collect();
-            let got: std::collections::HashSet<usize> =
-                lvr[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+            let truth: std::collections::HashSet<usize> =
+                ex.iter().take(k).map(|&(_, i)| i).collect();
+            let got: std::collections::HashSet<usize> = lvr[qi]
+                .iter()
+                .map(|r| r.id.parse::<usize>().unwrap())
+                .collect();
             hits += truth.intersection(&got).count();
         }
         let lv_recall = hits as f64 / (queries.len() * k) as f64;
         // Sign random-projection to dim/2 is lossy (a learned/PCA projection would recover more); the
         // rerank still lifts it well above chance. Real-data behaviour is measured in examples/leanvec.rs.
-        assert!(lv_recall > 0.75, "LeanVec rerank recall too low: {lv_recall:.3}");
+        assert!(
+            lv_recall > 0.75,
+            "LeanVec rerank recall too low: {lv_recall:.3}"
+        );
 
         // The GPU rerank kernel must reproduce the CPU rerank (the tested oracle) top-k per query.
         let gpu = warren.search_batch_gpu(&queries, k, c);
@@ -2134,7 +2376,10 @@ mod tests {
         for (g, cp) in gpu.iter().zip(&cpu) {
             let gs: std::collections::HashSet<&str> = g.iter().map(|r| r.id.as_str()).collect();
             let cs: std::collections::HashSet<&str> = cp.iter().map(|r| r.id.as_str()).collect();
-            assert_eq!(gs, cs, "GPU Warren rerank != CPU Warren rerank — kernel bug");
+            assert_eq!(
+                gs, cs,
+                "GPU Warren rerank != CPU Warren rerank — kernel bug"
+            );
         }
     }
 }

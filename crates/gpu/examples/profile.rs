@@ -4,25 +4,43 @@
 use foxstash_gpu::GpuFlatIndex;
 
 fn read_f32(p: &str) -> Vec<f32> {
-    std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    std::fs::read(p)
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }
 
 fn main() {
     let dir = std::env::var("VECS_DIR").unwrap();
-    let m: Vec<usize> = std::fs::read_to_string(format!("{dir}/meta.txt")).unwrap()
-        .split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let m: Vec<usize> = std::fs::read_to_string(format!("{dir}/meta.txt"))
+        .unwrap()
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     let dim = m[1];
     let k = 10usize;
     let train = read_f32(&format!("{dir}/train.bin"));
     let qs: Vec<Vec<f32>> = read_f32(&format!("{dir}/test.bin"))[..64 * dim]
-        .chunks_exact(dim).map(|r| r.to_vec()).collect();
-    let n = std::env::var("N").ok().and_then(|s| s.parse().ok()).unwrap_or(100000usize);
-    let vecs: Vec<Vec<f32>> = train[..n * dim].chunks_exact(dim).map(|r| r.to_vec()).collect();
+        .chunks_exact(dim)
+        .map(|r| r.to_vec())
+        .collect();
+    let n = std::env::var("N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100000usize);
+    let vecs: Vec<Vec<f32>> = train[..n * dim]
+        .chunks_exact(dim)
+        .map(|r| r.to_vec())
+        .collect();
     let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
 
     let reps = 200;
     println!("n={n} reps={reps}  (per-chunk stage time, µs; % of chunk)");
-    println!("{:>8} {:>4} {:>10} {:>10} {:>10}   {}", "mode", "b", "scan µs", "topk µs", "read µs", "split");
+    println!(
+        "{:>8} {:>4} {:>10} {:>10} {:>10}   split",
+        "mode", "b", "scan µs", "topk µs", "read µs"
+    );
     for (name, idx) in [
         ("SQ8", GpuFlatIndex::build(&vecs, ids.clone())),
         ("TR4", GpuFlatIndex::build_turborabit(&vecs, ids.clone(), 4)),
@@ -41,8 +59,13 @@ fn main() {
     }
 
     // Rerank pipeline stage breakdown (SQ8 coarse + f32 rerank), b=64.
-    let c = std::env::var("C").ok().and_then(|s| s.parse().ok()).unwrap_or(64usize);
-    println!("\nrerank pipeline (SQ8 coarse, C={c}, b=64): coarse(scan+topC) / rerank / read+cputopk");
+    let c = std::env::var("C")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64usize);
+    println!(
+        "\nrerank pipeline (SQ8 coarse, C={c}, b=64): coarse(scan+topC) / rerank / read+cputopk"
+    );
     let idx = GpuFlatIndex::build(&vecs, ids.clone()).with_gpu_rerank(&vecs);
     let q = &qs[..64.min(qs.len())];
     let _ = idx.profile_rerank(q, k, c, 5);
@@ -51,6 +74,11 @@ fn main() {
     let tot = a + b + d;
     println!(
         "  coarse {:.1}µs ({:.0}%) / rerank {:.1}µs ({:.0}%) / read {:.1}µs ({:.0}%)",
-        a * 1e6, a / tot * 100.0, b * 1e6, b / tot * 100.0, d * 1e6, d / tot * 100.0
+        a * 1e6,
+        a / tot * 100.0,
+        b * 1e6,
+        b / tot * 100.0,
+        d * 1e6,
+        d / tot * 100.0
     );
 }
