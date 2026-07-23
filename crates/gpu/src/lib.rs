@@ -177,10 +177,11 @@ fn scan_turborabit_tiled(
     }
 }
 
-/// GPU query rotation: `rq_t[j][q] = Σ_d R[j][d]·centered[q][d]` — the `R·(q−c)` that TR4/Warren need for
-/// rotated space, done on device instead of a per-query CPU `O(dim²)` matvec (measured ~half the coarse-scan
-/// time). Queries are centred on the CPU (cheap `O(dim)`) and uploaded; the output is `[dim][b]`, ready for
-/// the tiled scan. One thread per `(j, q)` output element streams `R`'s row `j` and query `q` contiguously.
+/// GPU query rotation: `rq_t[j][q] = Σ_d R[j][d]·centered_t[d][q]` — the `R·(q−c)` that TR4/Warren need for
+/// rotated space, done on device instead of a per-query CPU `O(dim²)` matvec. One thread per `(j, q)` output
+/// element; `centered` is **transposed `[dim][b]`** so at each `d` adjacent threads (adjacent `q`) read
+/// adjacent values — coalesced. (Reading it `[b][dim]` strided ran this at ~10 GFLOP/s — the whole TR4/Warren
+/// scan penalty.) `R`'s row `j` is broadcast across the warp (same `j`). Output is `[dim][b]` for the scan.
 #[cube(launch_unchecked)]
 fn rotate_queries(
     centered: &Array<f32>,
@@ -195,10 +196,9 @@ fn rotate_queries(
         let j = pos / bb;
         let q = pos % bb;
         let rrow = j * dd;
-        let qrow = q * dd;
         let mut acc = 0.0f32;
         for d in 0..dd {
-            acc += r_mat[rrow + d] * centered[qrow + d];
+            acc += r_mat[rrow + d] * centered[d * bb + q];
         }
         out[j * bb + q] = acc;
     }
@@ -744,7 +744,7 @@ impl GpuFlatIndex {
                     let mut s = 0.0f32;
                     for d in 0..dim {
                         let cd = q[d] - centroid[d];
-                        centered[qi * dim + d] = cd;
+                        centered[d * b + qi] = cd; // transposed [dim][b] for the coalesced rotation
                         s += cd * colsum_r[d];
                     }
                     cbs[qi] = cb * s;
@@ -1290,7 +1290,7 @@ impl WarrenRerankIndex {
             for (qi, q) in chunk.iter().enumerate() {
                 let mut qc = 0.0f32;
                 for d in 0..dim {
-                    centered[qi * dim + d] = q[d] - centroid[d];
+                    centered[d * b + qi] = q[d] - centroid[d]; // transposed [dim][b] for the coalesced rotation
                     qc += q[d] * centroid[d];
                 }
                 qcv[qi] = qc;
