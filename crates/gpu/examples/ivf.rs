@@ -54,4 +54,17 @@ fn main() {
         let q = qps(&|| ivf.search_batch(&qs, k, np));
         println!("{:>16} {r:>8.4} {q:>9.0}", format!("IVF nprobe={np}"));
     }
+
+    // Single-query (b=1) — IVF's real regime: flat has no batch reuse either, and IVF prunes to nprobe cells.
+    println!("\n--- single-query (b=1) latency: flat scans all n, IVF prunes ---");
+    let one = |f: &dyn Fn(&[Vec<f32>])| -> f64 {
+        for q in qs.iter().take(5) { f(std::slice::from_ref(q)); } // warm
+        let t = Instant::now();
+        for q in &qs { f(std::slice::from_ref(q)); }
+        qs.len() as f64 / t.elapsed().as_secs_f64()
+    };
+    println!("{:>16} {:>9.0}", "flat b=1", one(&|q| { flat.search_batch(q, k); }));
+    for np in [16usize, 64] {
+        println!("{:>16} {:>9.0}", format!("IVF b=1 np={np}"), one(&|q| { ivf.search_batch(q, k, np); }));
+    }
 }
