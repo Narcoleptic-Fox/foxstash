@@ -39,4 +39,18 @@ fn main() {
             );
         }
     }
+
+    // Rerank pipeline stage breakdown (SQ8 coarse + f32 rerank), b=64.
+    let c = std::env::var("C").ok().and_then(|s| s.parse().ok()).unwrap_or(64usize);
+    println!("\nrerank pipeline (SQ8 coarse, C={c}, b=64): coarse(scan+topC) / rerank / read+cputopk");
+    let idx = GpuFlatIndex::build(&vecs, ids.clone()).with_gpu_rerank(&vecs);
+    let q = &qs[..64.min(qs.len())];
+    let _ = idx.profile_rerank(q, k, c, 5);
+    let (a, b, d) = idx.profile_rerank(q, k, c, reps);
+    let (a, b, d) = (a / reps as f64, b / reps as f64, d / reps as f64);
+    let tot = a + b + d;
+    println!(
+        "  coarse {:.1}µs ({:.0}%) / rerank {:.1}µs ({:.0}%) / read {:.1}µs ({:.0}%)",
+        a * 1e6, a / tot * 100.0, b * 1e6, b / tot * 100.0, d * 1e6, d / tot * 100.0
+    );
 }

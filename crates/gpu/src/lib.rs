@@ -1079,6 +1079,66 @@ impl GpuFlatIndex {
         out_all
     }
 
+    /// Instrumentation: time the reranked pipeline's stages — coarse (scan + top-C) / rerank kernel /
+    /// readback+CPU-topk — with GPU syncs between them. `#[doc(hidden)]`. Returns `(coarse, rerank, read)` s.
+    #[doc(hidden)]
+    pub fn profile_rerank(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize, reps: usize) -> (f64, f64, f64) {
+        use std::time::Instant;
+        let corpus = self.rerank_f32.as_ref().expect("call with_gpu_rerank() first");
+        let (dim, n) = (self.dim, self.n);
+        let n_real = self.ids.len();
+        let b = queries.len().min(64);
+        let chunk = &queries[..b];
+        let sync = || cubecl::future::block_on(self.client.sync()).unwrap();
+        let (mut tc, mut tr, mut td) = (0.0, 0.0, 0.0);
+        for _ in 0..reps {
+            let t = Instant::now();
+            let oh = self.scan_chunk(chunk, b);
+            let (_os, oi) = self.topk_pipeline(oh, b, rerank_c);
+            sync();
+            tc += t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            let mut qf = vec![0f32; b * dim];
+            for (qi, q) in chunk.iter().enumerate() {
+                qf[qi * dim..qi * dim + dim].copy_from_slice(q);
+            }
+            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qf));
+            let outh = self.client.empty(b * rerank_c * 4);
+            let th = 256u32;
+            unsafe {
+                rerank_f32_dot::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(((b * rerank_c) as u32).div_ceil(th), 1, 1),
+                    CubeDim::new_1d(th),
+                    ArrayArg::from_raw_parts(qh, b * dim),
+                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    ArrayArg::from_raw_parts(corpus.clone(), n * dim),
+                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    b as u32, dim as u32, rerank_c as u32, n_real as u32,
+                );
+            }
+            sync();
+            tr += t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            let sb = self.client.read_one(outh).unwrap();
+            let ib = self.client.read_one(oi).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            let idxs: &[u32] = bytemuck::cast_slice(&ib);
+            for qi in 0..b {
+                let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
+                    .map(|ci| (scores[qi * rerank_c + ci], idxs[qi * rerank_c + ci] as usize))
+                    .filter(|&(s, i)| i < n_real && s > -3.0e37)
+                    .collect();
+                pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                pairs.truncate(k);
+            }
+            td += t.elapsed().as_secs_f64();
+        }
+        (tc, tr, td)
+    }
+
     /// The per-vector ids, in index order.
     pub fn ids(&self) -> &[String] {
         &self.ids
