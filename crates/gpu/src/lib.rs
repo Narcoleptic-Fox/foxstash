@@ -1587,6 +1587,145 @@ impl GpuIvfIndex {
     }
 }
 
+/// splitmix64 — a tiny deterministic PRNG for the sign projection (the crate has no `rand` outside tests).
+fn splitmix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Achlioptas sign random projection `[dim][rdim]`, entries `±1/√rdim` — a Johnson–Lindenstrauss map that
+/// preserves distances up to `~1/√rdim`, deterministic (no learned PCA yet; that's the accuracy follow-up).
+fn sign_projection(dim: usize, rdim: usize) -> Vec<f32> {
+    let s = 1.0 / (rdim as f32).sqrt();
+    let mut p = vec![0f32; dim * rdim];
+    for d in 0..dim {
+        for r in 0..rdim {
+            p[d * rdim + r] = if splitmix(((d as u64) << 20) ^ r as u64) & 1 == 0 { s } else { -s };
+        }
+    }
+    p
+}
+
+fn project(v: &[f32], proj: &[f32], rdim: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rdim];
+    for (d, &vd) in v.iter().enumerate() {
+        let base = d * rdim;
+        for r in 0..rdim {
+            out[r] += vd * proj[base + r];
+        }
+    }
+    out
+}
+
+/// **LeanVec-style** two-stage index: coarse-scan in a **reduced dimension** (a JL projection `dim→rdim`,
+/// SQ8), then rerank the top-C on the **full-dim** f32. The reduced scan does `rdim/dim` of the MACs and
+/// code bytes (~3× at 768→256), and the full-dim rerank recovers the accuracy the projection lost — so it
+/// can be *both* faster than a full-dim SQ8 flat scan *and* higher recall. First cut: a **sign random
+/// projection** (distance-preserving but not learned; a PCA/learned projection is the accuracy follow-up).
+pub struct LeanVecIndex {
+    inner: GpuFlatIndex, // reduced-dim SQ8 coarse scan
+    full_f32: cubecl::server::Handle,
+    proj: Vec<f32>,
+    dim: usize,
+    rdim: usize,
+    n_real: usize,
+}
+
+impl LeanVecIndex {
+    /// Build: project the corpus `dim→rdim`, build a reduced-dim SQ8 flat index for the coarse stage, and
+    /// upload the full-precision corpus for the rerank.
+    pub fn build(vecs: &[Vec<f32>], ids: Vec<String>, rdim: usize) -> Self {
+        assert!(!vecs.is_empty(), "empty corpus");
+        let (n_real, dim) = (vecs.len(), vecs[0].len());
+        assert!(rdim >= 1 && rdim < dim, "rdim must be in 1..dim");
+        let proj = sign_projection(dim, rdim);
+        let reduced: Vec<Vec<f32>> = vecs.iter().map(|v| project(v, &proj, rdim)).collect();
+        let inner = GpuFlatIndex::build(&reduced, ids);
+        let mut f = vec![0f32; n_real * dim];
+        for (i, v) in vecs.iter().enumerate() {
+            f[i * dim..i * dim + dim].copy_from_slice(v);
+        }
+        let full_f32 = inner.client.create(cubecl::bytes::Bytes::from_elems(f));
+        Self { inner, full_f32, proj, dim, rdim, n_real }
+    }
+
+    /// Nearest `k`: reduced-dim coarse scan → top-`rerank_c` → full-dim f32 rerank → top-`k`.
+    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, rerank_c: usize) -> Vec<Vec<SearchResult>> {
+        let (dim, n_real) = (self.dim, self.n_real);
+        let rq: Vec<Vec<f32>> = queries.iter().map(|q| project(q, &self.proj, self.rdim)).collect();
+        let cands = self.inner.coarse_candidates(&rq, rerank_c); // reduced-dim top-C indices
+        let ids = self.inner.ids();
+        let client = &self.inner.client;
+        let mut out_all = Vec::with_capacity(queries.len());
+        let batch = 64usize;
+        for (ci, chunk) in queries.chunks(batch).enumerate() {
+            let b = chunk.len();
+            let mut qf = vec![0f32; b * dim];
+            let mut cand = vec![n_real as u32; b * rerank_c]; // sentinel ⇒ −inf
+            for (qi, q) in chunk.iter().enumerate() {
+                qf[qi * dim..qi * dim + dim].copy_from_slice(q);
+                let cl = &cands[ci * batch + qi];
+                for (j, &c) in cl.iter().take(rerank_c).enumerate() {
+                    cand[qi * rerank_c + j] = c as u32;
+                }
+            }
+            let qh = client.create(cubecl::bytes::Bytes::from_elems(qf));
+            let ch = client.create(cubecl::bytes::Bytes::from_elems(cand.clone()));
+            let outh = client.empty(b * rerank_c * core::mem::size_of::<f32>());
+            let threads = 256u32;
+            unsafe {
+                rerank_f32_dot::launch_unchecked(
+                    client,
+                    CubeCount::Static(((b * rerank_c) as u32).div_ceil(threads), 1, 1),
+                    CubeDim::new_1d(threads),
+                    ArrayArg::from_raw_parts(qh, b * dim),
+                    ArrayArg::from_raw_parts(ch, b * rerank_c),
+                    ArrayArg::from_raw_parts(self.full_f32.clone(), n_real * dim),
+                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    b as u32,
+                    dim as u32,
+                    rerank_c as u32,
+                    n_real as u32,
+                );
+            }
+            let sb = client.read_one(outh).unwrap();
+            let scores: &[f32] = bytemuck::cast_slice(&sb);
+            for qi in 0..b {
+                let base = qi * rerank_c;
+                let mut pairs: Vec<(f32, usize)> = (0..rerank_c)
+                    .map(|j| (scores[base + j], cand[base + j] as usize))
+                    .filter(|&(s, i)| i < n_real && s > -3.0e37)
+                    .collect();
+                pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                pairs.truncate(k);
+                out_all.push(
+                    pairs
+                        .into_iter()
+                        .map(|(score, i)| SearchResult {
+                            id: ids[i].clone(),
+                            content: String::new(),
+                            score,
+                            metadata: None,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        out_all
+    }
+
+    /// Number of indexed vectors.
+    pub fn len(&self) -> usize {
+        self.n_real
+    }
+    /// Whether the index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.n_real == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1904,6 +2043,25 @@ mod tests {
         let lo = recall_ivf(1);
         let hi = recall_ivf(16);
         assert!(hi >= lo && hi > 0.9, "IVF recall should rise with nprobe: p1 {lo:.3} -> p16 {hi:.3}");
+
+        // LeanVec: reduced-dim coarse scan + full-dim rerank should recover high recall.
+        let lv = LeanVecIndex::build(&vecs, (0..n).map(|i| i.to_string()).collect(), dim / 2);
+        let lvr = lv.search_batch(&queries, k, 64);
+        let mut hits = 0usize;
+        for (qi, q) in queries.iter().enumerate() {
+            let mut ex: Vec<(f32, usize)> = (0..n)
+                .map(|i| (q.iter().zip(&vecs[i]).map(|(a, b)| a * b).sum::<f32>(), i))
+                .collect();
+            ex.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let truth: std::collections::HashSet<usize> = ex.iter().take(k).map(|&(_, i)| i).collect();
+            let got: std::collections::HashSet<usize> =
+                lvr[qi].iter().map(|r| r.id.parse::<usize>().unwrap()).collect();
+            hits += truth.intersection(&got).count();
+        }
+        let lv_recall = hits as f64 / (queries.len() * k) as f64;
+        // Sign random-projection to dim/2 is lossy (a learned/PCA projection would recover more); the
+        // rerank still lifts it well above chance. Real-data behaviour is measured in examples/leanvec.rs.
+        assert!(lv_recall > 0.75, "LeanVec rerank recall too low: {lv_recall:.3}");
 
         // The GPU rerank kernel must reproduce the CPU rerank (the tested oracle) top-k per query.
         let gpu = warren.search_batch_gpu(&queries, k, c);
