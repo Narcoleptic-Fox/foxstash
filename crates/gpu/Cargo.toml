@@ -9,5 +9,9 @@ foxstash-core = { path = "../core" }
 cubecl = { version = "0.10", features = ["wgpu"] }
 bytemuck = "1"
 
+[features]
+# Native AMD ROCm/HIP backend (vs the default wgpu→WGSL→Vulkan path). Build/bench with `--features hip`.
+hip = ["cubecl/hip"]
+
 [dev-dependencies]
 rand = "0.9"

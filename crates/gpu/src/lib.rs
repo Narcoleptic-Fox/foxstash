@@ -16,6 +16,10 @@ use foxstash_core::vector::rabitq::RaBitQuantizer;
 use foxstash_core::vector::turborabit::{TurboRabitCode, TurboRabitQuantizer};
 pub use foxstash_core::SearchResult;
 
+// Backend: native ROCm/HIP when built with `--features hip`, else wgpu→WGSL→Vulkan (the portable default).
+#[cfg(feature = "hip")]
+type Rt = cubecl::hip::HipRuntime;
+#[cfg(not(feature = "hip"))]
 type Rt = cubecl::wgpu::WgpuRuntime;
 type Client = ComputeClient<Rt>;
 
