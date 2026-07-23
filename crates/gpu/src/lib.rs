@@ -238,6 +238,44 @@ fn rerank_f32_dot(
     }
 }
 
+/// IVF cell scan (SQ8, coalesced). Thread per (query, candidate-slot); `cand_idx[q][slot]` is a **reordered**
+/// index. Because the corpus is reordered by cell and candidate lists are filled cell-by-cell, a cell's
+/// entries are *contiguous* — so adjacent threads read adjacent codes (`codes_w[d·n/4 + cand/4]`), the same
+/// coalescing the flat scan gets. SQ8 (4× less data than the f32 gather) + coalesced is what makes IVF pay.
+/// Query pre-scaled `[dim][b]` (the `Σq·min` constant drops, as in the flat SQ8 scan). Sentinel ⇒ −inf.
+#[cube(launch_unchecked)]
+fn ivf_scan_sq8(
+    query_t: &Array<f32>,
+    codes_w: &Array<u32>,
+    cand_idx: &Array<u32>,
+    out: &mut Array<f32>,
+    #[comptime] n: u32,
+    #[comptime] b: u32,
+    #[comptime] dim: u32,
+    #[comptime] cc: u32,
+    #[comptime] n_real: u32,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos < (b * cc) as usize {
+        let (nn, bb, dd, ccu) = (n as usize, b as usize, dim as usize, cc as usize);
+        let q = pos / ccu;
+        let cand = cand_idx[pos] as usize;
+        if cand < n_real as usize {
+            let nw = nn / 4usize;
+            let wi = cand / 4usize;
+            let sh = ((cand % 4usize) as u32) * 8u32;
+            let mut s = 0.0f32;
+            for d in 0..dd {
+                let c = (codes_w[d * nw + wi] >> sh) & 255u32;
+                s += query_t[d * bb + q] * (c as f32);
+            }
+            out[pos] = s;
+        } else {
+            out[pos] = -3.0e38f32;
+        }
+    }
+}
+
 /// GPU Warren residual rerank: **one thread per (query, candidate)** recomputes the residual-refined dot on
 /// device, moving the `O(C·dim)` rerank off the CPU (which capped the two-stage at ~1000 QPS). It gathers
 /// the candidate's 4-bit scan code (nibble) + 8+8 residual (byte) and evaluates
@@ -1385,63 +1423,98 @@ fn kmeans(vecs: &[Vec<f32>], nlist: usize, iters: usize) -> (Vec<Vec<f32>>, Vec<
     (cent, assign)
 }
 
-/// GPU **IVF** index (Phase 2 — the scale lever). Cluster the corpus into `nlist` cells (k-means); at
-/// query time scan only the `nprobe` nearest cells instead of all `n`, so the scan is `~n·nprobe/nlist`
-/// distances — **sub-linear in n**, where the flat scan is O(n). Centroid search runs on the CPU (`nlist`
-/// is small); the per-cell candidate scan reuses the exact f32 gather kernel [`rerank_f32_dot`]. First cut:
-/// correct + sub-linear, exact f32 candidates (recall bounded only by whether the true NN is in a probed
-/// cell). The cell scan is a scattered gather (not yet reordered contiguous-by-cell) — a follow-up.
+/// GPU **IVF** index (Phase 2 — the scale lever). Cluster the corpus into `nlist` cells (k-means); at query
+/// time scan only the `nprobe` nearest cells instead of all `n`, so the scan is `~n·nprobe/nlist` distances
+/// — **sub-linear in n**, where the flat scan is O(n). The corpus is **reordered by cell** and **SQ8-coded
+/// transposed `[dim][n/4]`**, so a cell's vectors are contiguous and the per-cell scan is *coalesced* (the
+/// [`ivf_scan_sq8`] kernel) — 4× less data than an f32 gather and warp-coalesced, the two things that make
+/// IVF pay. Centroid search is on the CPU (`nlist` small). Candidates are the ~0.97-recall SQ8 estimate
+/// within the probed cells; recall vs exact rises with `nprobe` (cell coverage) toward SQ8's ceiling.
 pub struct GpuIvfIndex {
     client: Client,
-    /// Full-precision corpus, row-major `[n][dim]`, for the exact candidate scan.
-    corpus_f32: cubecl::server::Handle,
-    /// `[nlist][dim]` cell centroids (CPU — centroid search is small).
+    /// SQ8 codes of the **reordered** corpus, transposed `[dim][n/4]` (coalesced cell scan).
+    codes_w: cubecl::server::Handle,
+    /// Per-dim SQ8 scale, to pre-scale the query (`Σq·min` constant drops, as in the flat scan).
+    scale: Vec<f32>,
+    /// `[nlist][dim]` cell centroids (CPU centroid search).
     centroids: Vec<Vec<f32>>,
-    /// Inverted lists: `cells[c]` = original vector indices assigned to cell `c`.
-    cells: Vec<Vec<u32>>,
-    max_cell: usize,
+    /// `cell_offsets[c]..cell_offsets[c+1]` = cell `c`'s contiguous span of **reordered** indices.
+    cell_offsets: Vec<usize>,
+    /// Ids in reordered order (a reordered index maps straight to its id).
     ids: Vec<String>,
-    n: usize,
+    max_cell: usize,
+    n: usize,      // padded to a multiple of 4 for the [dim][n/4] packing
+    n_real: usize, // = ids.len()
     dim: usize,
 }
 
 impl GpuIvfIndex {
-    /// Build: k-means into `nlist` cells (`iters` Lloyd iterations), then upload the f32 corpus.
+    /// Build: k-means into `nlist` cells (`iters` Lloyd iterations), reorder the corpus by cell, and upload
+    /// the reordered SQ8 codes transposed for a coalesced cell scan.
     pub fn build(vecs: &[Vec<f32>], ids: Vec<String>, nlist: usize, iters: usize) -> Self {
         assert!(!vecs.is_empty(), "empty corpus");
         assert!(nlist >= 1 && nlist <= vecs.len(), "nlist must be in 1..=n");
-        let (n, dim) = (vecs.len(), vecs[0].len());
+        let (n_real, dim) = (vecs.len(), vecs[0].len());
         let (centroids, assign) = kmeans(vecs, nlist, iters);
+
+        // Reorder by cell: order = concat of cells; cell_offsets delimit each cell's contiguous span.
         let mut cells = vec![Vec::new(); nlist];
         for (vi, &a) in assign.iter().enumerate() {
-            cells[a].push(vi as u32);
+            cells[a].push(vi);
         }
         let max_cell = cells.iter().map(|c| c.len()).max().unwrap_or(0);
-
-        let mut f = vec![0f32; n * dim];
-        for (i, v) in vecs.iter().enumerate() {
-            f[i * dim..i * dim + dim].copy_from_slice(v);
+        let mut order = Vec::with_capacity(n_real);
+        let mut cell_offsets = vec![0usize; nlist + 1];
+        for (c, cell) in cells.iter().enumerate() {
+            cell_offsets[c] = order.len();
+            order.extend_from_slice(cell);
         }
+        cell_offsets[nlist] = order.len();
+        let ids: Vec<String> = order.iter().map(|&o| ids[o].clone()).collect();
+
+        // SQ8 over the whole corpus; code the reordered vectors, transposed [dim][n/4].
+        let n = n_real.div_ceil(4) * 4;
+        let mut lo = vec![f32::INFINITY; dim];
+        let mut hi = vec![f32::NEG_INFINITY; dim];
+        for v in vecs {
+            for d in 0..dim {
+                lo[d] = lo[d].min(v[d]);
+                hi[d] = hi[d].max(v[d]);
+            }
+        }
+        let scale: Vec<f32> = (0..dim).map(|d| ((hi[d] - lo[d]) / 255.0).max(1e-12)).collect();
+        let nw = n / 4;
+        let mut cw = vec![0u32; dim * nw];
+        for (newi, &orig) in order.iter().enumerate() {
+            let v = &vecs[orig];
+            for d in 0..dim {
+                let code = (((v[d] - lo[d]) / scale[d]).round().clamp(0.0, 255.0)) as u32;
+                cw[d * nw + newi / 4] |= code << (8 * (newi % 4) as u32);
+            }
+        }
+
         let client = Rt::client(&Default::default());
-        let corpus_f32 = client.create(cubecl::bytes::Bytes::from_elems(f));
-        Self { client, corpus_f32, centroids, cells, max_cell, ids, n, dim }
+        let codes_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
+        Self { client, codes_w, scale, centroids, cell_offsets, ids, max_cell, n, n_real, dim }
     }
 
-    /// Nearest `k` for many queries, probing the `nprobe` nearest cells. Higher `nprobe` → higher recall,
-    /// more candidates scanned (recall→1 as nprobe→nlist, which is just the flat scan).
+    /// Nearest `k` per query, probing the `nprobe` nearest cells. Higher `nprobe` → more cell coverage →
+    /// recall rises toward SQ8's flat-scan ceiling (which `nprobe = nlist` reproduces exactly).
     pub fn search_batch(&self, queries: &[Vec<f32>], k: usize, nprobe: usize) -> Vec<Vec<SearchResult>> {
         let (n, dim) = (self.n, self.dim);
         let nprobe = nprobe.min(self.centroids.len());
-        let max_cand = nprobe * self.max_cell.max(1); // fixed candidate width (padded with the n sentinel)
+        let max_cand = (nprobe * self.max_cell.max(1)).max(1); // fixed candidate width (padded to n sentinel)
         let mut out_all = Vec::with_capacity(queries.len());
         let batch = 64usize;
         for chunk in queries.chunks(batch) {
             let b = chunk.len();
-            let mut qf = vec![0f32; b * dim];
-            let mut cand = vec![n as u32; b * max_cand]; // sentinel n ≥ n_real ⇒ scored −inf, dropped
+            let mut qt = vec![0f32; dim * b]; // [dim][b] pre-scaled
+            let mut cand = vec![n as u32; b * max_cand]; // sentinel n ≥ n_real ⇒ −inf, dropped
             for (qi, q) in chunk.iter().enumerate() {
-                qf[qi * dim..qi * dim + dim].copy_from_slice(q);
-                // centroid search on the CPU: the nprobe nearest cells for this query.
+                for d in 0..dim {
+                    qt[d * b + qi] = q[d] * self.scale[d];
+                }
+                // centroid search (CPU): the nprobe nearest cells.
                 let mut cd: Vec<(f32, usize)> = self
                     .centroids
                     .iter()
@@ -1449,32 +1522,33 @@ impl GpuIvfIndex {
                     .map(|(ci, c)| (q.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(), ci))
                     .collect();
                 cd.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // fill candidates cell-by-cell with each cell's contiguous reordered-index span (coalesced).
                 let mut w = qi * max_cand;
                 for &(_, ci) in cd.iter().take(nprobe) {
-                    for &vidx in &self.cells[ci] {
-                        cand[w] = vidx;
+                    for newi in self.cell_offsets[ci]..self.cell_offsets[ci + 1] {
+                        cand[w] = newi as u32;
                         w += 1;
                     }
                 }
             }
-            // exact f32 gather-scan of the probed candidates (reuses the rerank kernel).
-            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qf));
+            let qh = self.client.create(cubecl::bytes::Bytes::from_elems(qt));
             let ch = self.client.create(cubecl::bytes::Bytes::from_elems(cand.clone()));
             let outh = self.client.empty(b * max_cand * core::mem::size_of::<f32>());
             let threads = 256u32;
             unsafe {
-                rerank_f32_dot::launch_unchecked(
+                ivf_scan_sq8::launch_unchecked(
                     &self.client,
                     CubeCount::Static(((b * max_cand) as u32).div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
                     ArrayArg::from_raw_parts(qh, b * dim),
+                    ArrayArg::from_raw_parts(self.codes_w.clone(), dim * (n / 4)),
                     ArrayArg::from_raw_parts(ch, b * max_cand),
-                    ArrayArg::from_raw_parts(self.corpus_f32.clone(), n * dim),
                     ArrayArg::from_raw_parts(outh.clone(), b * max_cand),
+                    n as u32,
                     b as u32,
                     dim as u32,
                     max_cand as u32,
-                    n as u32,
+                    self.n_real as u32,
                 );
             }
             let sb = self.client.read_one(outh).unwrap();
@@ -1483,7 +1557,7 @@ impl GpuIvfIndex {
                 let base = qi * max_cand;
                 let mut pairs: Vec<(f32, usize)> = (0..max_cand)
                     .map(|j| (scores[base + j], cand[base + j] as usize))
-                    .filter(|&(s, i)| i < n && s > -3.0e37)
+                    .filter(|&(s, i)| i < self.n_real && s > -3.0e37)
                     .collect();
                 pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 pairs.truncate(k);
@@ -1505,11 +1579,11 @@ impl GpuIvfIndex {
 
     /// Number of indexed vectors.
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.n_real
     }
     /// Whether the index is empty.
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.n_real == 0
     }
 }
 
