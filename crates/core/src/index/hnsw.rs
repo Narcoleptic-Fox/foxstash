@@ -4589,10 +4589,7 @@ fn greedy_visited(
     work.push((d(start), start as u32, false));
     scratch.seen[start] = gen;
 
-    loop {
-        let Some(i) = work.iter().position(|&(_, _, e)| !e) else {
-            break;
-        };
+    while let Some(i) = work.iter().position(|&(_, _, e)| !e) {
         work[i].2 = true;
         let p = work[i].1;
         visited.push(p);
