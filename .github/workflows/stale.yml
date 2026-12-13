@@ -52,7 +52,9 @@ jobs:
 
           # Labels that prevent stale processing
           exempt-issue-labels: "pinned,security,help wanted,good first issue"
-          exempt-pr-labels: "pinned,security,help wanted,good first issue"
+          # Dependabot PRs carry `dependencies`. Closing them makes Dependabot stop proposing that
+          # version ("OK, I won't notify you again"), so a stale close silently drops the bump.
+          exempt-pr-labels: "pinned,security,help wanted,good first issue,dependencies"
 
           # Do not mark issues/PRs stale if they have been assigned
           exempt-all-assignees: true

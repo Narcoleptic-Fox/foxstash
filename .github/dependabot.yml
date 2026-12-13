@@ -39,3 +39,8 @@ updates:
       - ci
     commit-message:
       prefix: "ci(deps)"
+    ignore:
+      # The toolchain pin is bumped by hand after a local clippy/test pass (see ci.yml).
+      # dtolnay/rust-toolchain also pre-creates branches for Rust versions that do not
+      # exist yet (it proposed 1.120.0 while stable was 1.100.1), so its bumps are noise.
+      - dependency-name: dtolnay/rust-toolchain
