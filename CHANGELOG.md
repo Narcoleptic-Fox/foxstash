@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **BREAKING (`onnx` feature): `ort` 2.0.0-rc.12 → 2.0.0-rc.15, which requires ONNX Runtime 1.31 or
+  newer.** Loading an older runtime (for example 1.23) now fails at first use with "expected
+  version >= '1.31.x'". rc.15 also removed ort's implicit global environment, so `OnnxEmbedder` now
+  keeps one process-wide `ort::Environment` and builds every session against it. `init_from` must
+  be called at most once and before the first `OnnxEmbedder::new`; a second call, or a call after an
+  embedder exists, returns `RagError::EmbeddingError` instead of silently keeping the first runtime.
+
 ## [0.9.0] - 2026-10-17
 
 A breaking release: `Storage::TurboQuant` is removed. The headline non-breaking work is the
