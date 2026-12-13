@@ -17,11 +17,16 @@ use foxstash_core::vector::turborabit::{TurboRabitCode, TurboRabitQuantizer};
 pub use foxstash_core::SearchResult;
 
 // Backend: native ROCm/HIP when built with `--features hip`, else wgpu→WGSL→Vulkan (the portable default).
-#[cfg(feature = "hip")]
-type Rt = cubecl::hip::HipRuntime;
-#[cfg(not(feature = "hip"))]
-type Rt = cubecl::wgpu::WgpuRuntime;
-type Client = ComputeClient<Rt>;
+type Client = cubecl::client::Client;
+
+/// Compute client for the backend selected by the `hip` feature (HIP, else wgpu).
+fn new_client() -> Client {
+    #[cfg(feature = "hip")]
+    let device = cubecl::Device::Hip(Default::default());
+    #[cfg(not(feature = "hip"))]
+    let device = cubecl::Device::Wgpu(Default::default());
+    device.client()
+}
 
 /// GEMM-tiled SQ8 scan: **one thread per candidate `i`** (grid = `n`, not `b·n`), looping over all `b`
 /// queries so each corpus code word is read from DRAM **once** and reused across the whole query batch. A
@@ -30,9 +35,9 @@ type Client = ComputeClient<Rt>;
 /// the reuse; `b` is comptime so the `q` loops `#[unroll]` and the `b` accumulators stay in registers.
 #[cube(launch_unchecked)]
 fn scan_sq8_tiled(
-    query_t: &Array<f32>,
-    corpus_w: &Array<u32>,
-    out: &mut Array<f32>,
+    query_t: &[f32],
+    corpus_w: &[u32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -65,9 +70,9 @@ fn scan_sq8_tiled(
 /// Tiled Sign1 scan — [`scan_sq8_tiled`]'s one-thread-per-candidate corpus reuse, applied to the sign-dot.
 #[cube(launch_unchecked)]
 fn scan_sign1_tiled(
-    query_t: &Array<f32>,
-    signs_w: &Array<u32>,
-    out: &mut Array<f32>,
+    query_t: &[f32],
+    signs_w: &[u32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -101,11 +106,11 @@ fn scan_sign1_tiled(
 /// once): `score = 2·est_factor·s − dtc_sq`.
 #[cube(launch_unchecked)]
 fn scan_rabitq_tiled(
-    rq_t: &Array<f32>,
-    signs_w: &Array<u32>,
-    dtc_sq: &Array<f32>,
-    est_factor: &Array<f32>,
-    out: &mut Array<f32>,
+    rq_t: &[f32],
+    signs_w: &[u32],
+    dtc_sq: &[f32],
+    est_factor: &[f32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -141,12 +146,12 @@ fn scan_rabitq_tiled(
 /// `score = −(dtc_sq + f_rescale·(ip + cb_sum))`.
 #[cube(launch_unchecked)]
 fn scan_turborabit_tiled(
-    rq_t: &Array<f32>,
-    codes_w: &Array<u32>,
-    dtc_sq: &Array<f32>,
-    f_rescale: &Array<f32>,
-    cb_sum: &Array<f32>,
-    out: &mut Array<f32>,
+    rq_t: &[f32],
+    codes_w: &[u32],
+    dtc_sq: &[f32],
+    f_rescale: &[f32],
+    cb_sum: &[f32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -188,9 +193,9 @@ fn scan_turborabit_tiled(
 /// scan penalty.) `R`'s row `j` is broadcast across the warp (same `j`). Output is `[dim][b]` for the scan.
 #[cube(launch_unchecked)]
 fn rotate_queries(
-    centered: &Array<f32>,
-    r_mat: &Array<f32>,
-    out: &mut Array<f32>,
+    centered: &[f32],
+    r_mat: &[f32],
+    out: &mut [f32],
     #[comptime] b: u32,
     #[comptime] dim: u32,
 ) {
@@ -214,10 +219,10 @@ fn rotate_queries(
 /// candidates score −inf.
 #[cube(launch_unchecked)]
 fn rerank_f32_dot(
-    query: &Array<f32>,
-    cand_idx: &Array<u32>,
-    corpus: &Array<f32>,
-    out: &mut Array<f32>,
+    query: &[f32],
+    cand_idx: &[u32],
+    corpus: &[f32],
+    out: &mut [f32],
     #[comptime] b: u32,
     #[comptime] dim: u32,
     #[comptime] cc: u32,
@@ -249,10 +254,10 @@ fn rerank_f32_dot(
 /// Query pre-scaled `[dim][b]` (the `Σq·min` constant drops, as in the flat SQ8 scan). Sentinel ⇒ −inf.
 #[cube(launch_unchecked)]
 fn ivf_scan_sq8(
-    query_t: &Array<f32>,
-    codes_w: &Array<u32>,
-    cand_idx: &Array<u32>,
-    out: &mut Array<f32>,
+    query_t: &[f32],
+    codes_w: &[u32],
+    cand_idx: &[u32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -288,18 +293,18 @@ fn ivf_scan_sq8(
 /// `reconstruct_rotated`. OOB/padded candidates (`cand ≥ n_real`) score −inf so the final top-k drops them.
 #[cube(launch_unchecked)]
 fn rerank_mouse(
-    rq_t: &Array<f32>,
-    mouse_rc: &Array<f32>,
-    qc: &Array<f32>,
-    cand_idx: &Array<u32>,
-    codes_w: &Array<u32>,
-    c1_w: &Array<u32>,
-    c2_w: &Array<u32>,
-    scale: &Array<f32>,
-    bias: &Array<f32>,
-    step1: &Array<f32>,
-    step2: &Array<f32>,
-    out: &mut Array<f32>,
+    rq_t: &[f32],
+    mouse_rc: &[f32],
+    qc: &[f32],
+    cand_idx: &[u32],
+    codes_w: &[u32],
+    c1_w: &[u32],
+    c2_w: &[u32],
+    scale: &[f32],
+    bias: &[f32],
+    step1: &[f32],
+    step2: &[f32],
+    out: &mut [f32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] dim: u32,
@@ -345,9 +350,9 @@ fn rerank_mouse(
 /// batch size (see `topk_pipeline`) so a single query still fills the GPU.
 #[cube(launch_unchecked)]
 fn topk_partial(
-    dists: &Array<f32>,
-    ps: &mut Array<f32>,
-    pi: &mut Array<u32>,
+    dists: &[f32],
+    ps: &mut [f32],
+    pi: &mut [u32],
     #[comptime] n: u32,
     #[comptime] b: u32,
     #[comptime] t: u32,
@@ -401,10 +406,10 @@ fn topk_partial(
 /// (a global top-k item is best in its own partial, whose span some worker owns).
 #[cube(launch_unchecked)]
 fn topk_reduce(
-    ps: &Array<f32>,
-    pi: &Array<u32>,
-    os: &mut Array<f32>,
-    oi: &mut Array<u32>,
+    ps: &[f32],
+    pi: &[u32],
+    os: &mut [f32],
+    oi: &mut [u32],
     #[comptime] b: u32,
     #[comptime] p: u32,
     #[comptime] g: u32,
@@ -516,7 +521,7 @@ impl GpuFlatIndex {
             }
         }
 
-        let client = Rt::client(&Default::default());
+        let client = new_client();
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
         Self {
             client,
@@ -557,7 +562,7 @@ impl GpuFlatIndex {
             }
         }
 
-        let client = Rt::client(&Default::default());
+        let client = new_client();
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
         Self {
             client,
@@ -602,7 +607,7 @@ impl GpuFlatIndex {
             est[i] = code.est_factor;
         }
 
-        let client = Rt::client(&Default::default());
+        let client = new_client();
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(sw));
         let dtc_sq = client.create(cubecl::bytes::Bytes::from_elems(dtc));
         let est_factor = client.create(cubecl::bytes::Bytes::from_elems(est));
@@ -661,7 +666,7 @@ impl GpuFlatIndex {
             }
         }
 
-        let client = Rt::client(&Default::default());
+        let client = new_client();
         let corpus_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
         let dtc_sq = client.create(cubecl::bytes::Bytes::from_elems(dtc));
         let f_rescale = client.create(cubecl::bytes::Bytes::from_elems(fr));
@@ -707,9 +712,9 @@ impl GpuFlatIndex {
                         &self.client,
                         tiled_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(qh, b * dim),
-                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
-                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        BufferArg::from_raw_parts(qh, b * dim),
+                        BufferArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 4)),
+                        BufferArg::from_raw_parts(oh.clone(), b * n),
                         n as u32,
                         b as u32,
                         dim as u32,
@@ -729,9 +734,9 @@ impl GpuFlatIndex {
                         &self.client,
                         tiled_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(qh, b * dim),
-                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
-                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        BufferArg::from_raw_parts(qh, b * dim),
+                        BufferArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
+                        BufferArg::from_raw_parts(oh.clone(), b * n),
                         n as u32,
                         b as u32,
                         dim as u32,
@@ -757,11 +762,11 @@ impl GpuFlatIndex {
                         &self.client,
                         tiled_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(qh, b * dim),
-                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
-                        ArrayArg::from_raw_parts(dtc_sq.clone(), n),
-                        ArrayArg::from_raw_parts(est_factor.clone(), n),
-                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        BufferArg::from_raw_parts(qh, b * dim),
+                        BufferArg::from_raw_parts(self.corpus_w.clone(), dim * (n / 32)),
+                        BufferArg::from_raw_parts(dtc_sq.clone(), n),
+                        BufferArg::from_raw_parts(est_factor.clone(), n),
+                        BufferArg::from_raw_parts(oh.clone(), b * n),
                         n as u32,
                         b as u32,
                         dim as u32,
@@ -807,9 +812,9 @@ impl GpuFlatIndex {
                         &self.client,
                         rot_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(cenh, b * dim),
-                        ArrayArg::from_raw_parts(r_w.clone(), dim * dim),
-                        ArrayArg::from_raw_parts(rqth.clone(), dim * b),
+                        BufferArg::from_raw_parts(cenh, b * dim),
+                        BufferArg::from_raw_parts(r_w.clone(), dim * dim),
+                        BufferArg::from_raw_parts(rqth.clone(), dim * b),
                         b as u32,
                         dim as u32,
                     );
@@ -817,12 +822,12 @@ impl GpuFlatIndex {
                         &self.client,
                         tiled_count,
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(rqth, b * dim),
-                        ArrayArg::from_raw_parts(self.corpus_w.clone(), dim * (n / cw)),
-                        ArrayArg::from_raw_parts(dtc_sq.clone(), n),
-                        ArrayArg::from_raw_parts(f_rescale.clone(), n),
-                        ArrayArg::from_raw_parts(cbh, b),
-                        ArrayArg::from_raw_parts(oh.clone(), b * n),
+                        BufferArg::from_raw_parts(rqth, b * dim),
+                        BufferArg::from_raw_parts(self.corpus_w.clone(), dim * (n / cw)),
+                        BufferArg::from_raw_parts(dtc_sq.clone(), n),
+                        BufferArg::from_raw_parts(f_rescale.clone(), n),
+                        BufferArg::from_raw_parts(cbh, b),
+                        BufferArg::from_raw_parts(oh.clone(), b * n),
                         n as u32,
                         b as u32,
                         dim as u32,
@@ -902,9 +907,9 @@ impl GpuFlatIndex {
                 &self.client,
                 CubeCount::Static(((b as u32) * tw).div_ceil(th), 1, 1),
                 CubeDim::new_1d(th),
-                ArrayArg::from_raw_parts(oh, b * n),
-                ArrayArg::from_raw_parts(ps.clone(), b * tw as usize * k),
-                ArrayArg::from_raw_parts(pi.clone(), b * tw as usize * k),
+                BufferArg::from_raw_parts(oh, b * n),
+                BufferArg::from_raw_parts(ps.clone(), b * tw as usize * k),
+                BufferArg::from_raw_parts(pi.clone(), b * tw as usize * k),
                 n as u32,
                 b as u32,
                 tw,
@@ -926,10 +931,10 @@ impl GpuFlatIndex {
                     &self.client,
                     CubeCount::Static(((b as u32) * g).div_ceil(th).max(1), 1, 1),
                     CubeDim::new_1d(th),
-                    ArrayArg::from_raw_parts(cur_s, b * p as usize * k),
-                    ArrayArg::from_raw_parts(cur_i, b * p as usize * k),
-                    ArrayArg::from_raw_parts(os.clone(), b * g as usize * k),
-                    ArrayArg::from_raw_parts(oi.clone(), b * g as usize * k),
+                    BufferArg::from_raw_parts(cur_s, b * p as usize * k),
+                    BufferArg::from_raw_parts(cur_i, b * p as usize * k),
+                    BufferArg::from_raw_parts(os.clone(), b * g as usize * k),
+                    BufferArg::from_raw_parts(oi.clone(), b * g as usize * k),
                     b as u32,
                     p,
                     g,
@@ -1106,10 +1111,10 @@ impl GpuFlatIndex {
                     &self.client,
                     CubeCount::Static(total.div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(qh, b * dim),
-                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
-                    ArrayArg::from_raw_parts(corpus.clone(), n * dim),
-                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(qh, b * dim),
+                    BufferArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(corpus.clone(), n * dim),
+                    BufferArg::from_raw_parts(outh.clone(), b * rerank_c),
                     b as u32,
                     dim as u32,
                     rerank_c as u32,
@@ -1189,10 +1194,10 @@ impl GpuFlatIndex {
                     &self.client,
                     CubeCount::Static(((b * rerank_c) as u32).div_ceil(th), 1, 1),
                     CubeDim::new_1d(th),
-                    ArrayArg::from_raw_parts(qh, b * dim),
-                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
-                    ArrayArg::from_raw_parts(corpus.clone(), n * dim),
-                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(qh, b * dim),
+                    BufferArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(corpus.clone(), n * dim),
+                    BufferArg::from_raw_parts(outh.clone(), b * rerank_c),
                     b as u32,
                     dim as u32,
                     rerank_c as u32,
@@ -1500,9 +1505,9 @@ impl MouseRerankIndex {
                     client,
                     rot_count,
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(cenh, b * dim),
-                    ArrayArg::from_raw_parts(r_w.clone(), dim * dim),
-                    ArrayArg::from_raw_parts(rqth.clone(), dim * b),
+                    BufferArg::from_raw_parts(cenh, b * dim),
+                    BufferArg::from_raw_parts(r_w.clone(), dim * dim),
+                    BufferArg::from_raw_parts(rqth.clone(), dim * b),
                     b as u32,
                     dim as u32,
                 );
@@ -1516,18 +1521,18 @@ impl MouseRerankIndex {
                     client,
                     CubeCount::Static(total.div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(rqth, dim * b),
-                    ArrayArg::from_raw_parts(rch, dim),
-                    ArrayArg::from_raw_parts(qch, b),
-                    ArrayArg::from_raw_parts(oi.clone(), b * rerank_c),
-                    ArrayArg::from_raw_parts(self.inner.corpus_w.clone(), dim * (n / 8)),
-                    ArrayArg::from_raw_parts(self.c1_w.clone(), dim * (n / 4)),
-                    ArrayArg::from_raw_parts(self.c2_w.clone(), dim * (n / 4)),
-                    ArrayArg::from_raw_parts(self.g_scale.clone(), n),
-                    ArrayArg::from_raw_parts(self.g_bias.clone(), n),
-                    ArrayArg::from_raw_parts(self.g_step1.clone(), n),
-                    ArrayArg::from_raw_parts(self.g_step2.clone(), n),
-                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(rqth, dim * b),
+                    BufferArg::from_raw_parts(rch, dim),
+                    BufferArg::from_raw_parts(qch, b),
+                    BufferArg::from_raw_parts(oi.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(self.inner.corpus_w.clone(), dim * (n / 8)),
+                    BufferArg::from_raw_parts(self.c1_w.clone(), dim * (n / 4)),
+                    BufferArg::from_raw_parts(self.c2_w.clone(), dim * (n / 4)),
+                    BufferArg::from_raw_parts(self.g_scale.clone(), n),
+                    BufferArg::from_raw_parts(self.g_bias.clone(), n),
+                    BufferArg::from_raw_parts(self.g_step1.clone(), n),
+                    BufferArg::from_raw_parts(self.g_step2.clone(), n),
+                    BufferArg::from_raw_parts(outh.clone(), b * rerank_c),
                     n as u32,
                     b as u32,
                     dim as u32,
@@ -1695,7 +1700,7 @@ impl GpuIvfIndex {
             }
         }
 
-        let client = Rt::client(&Default::default());
+        let client = new_client();
         let codes_w = client.create(cubecl::bytes::Bytes::from_elems(cw));
         Self {
             client,
@@ -1767,10 +1772,10 @@ impl GpuIvfIndex {
                     &self.client,
                     CubeCount::Static(((b * max_cand) as u32).div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(qh, b * dim),
-                    ArrayArg::from_raw_parts(self.codes_w.clone(), dim * (n / 4)),
-                    ArrayArg::from_raw_parts(ch, b * max_cand),
-                    ArrayArg::from_raw_parts(outh.clone(), b * max_cand),
+                    BufferArg::from_raw_parts(qh, b * dim),
+                    BufferArg::from_raw_parts(self.codes_w.clone(), dim * (n / 4)),
+                    BufferArg::from_raw_parts(ch, b * max_cand),
+                    BufferArg::from_raw_parts(outh.clone(), b * max_cand),
                     n as u32,
                     b as u32,
                     dim as u32,
@@ -1926,10 +1931,10 @@ impl LeanVecIndex {
                     client,
                     CubeCount::Static(((b * rerank_c) as u32).div_ceil(threads), 1, 1),
                     CubeDim::new_1d(threads),
-                    ArrayArg::from_raw_parts(qh, b * dim),
-                    ArrayArg::from_raw_parts(ch, b * rerank_c),
-                    ArrayArg::from_raw_parts(self.full_f32.clone(), n_real * dim),
-                    ArrayArg::from_raw_parts(outh.clone(), b * rerank_c),
+                    BufferArg::from_raw_parts(qh, b * dim),
+                    BufferArg::from_raw_parts(ch, b * rerank_c),
+                    BufferArg::from_raw_parts(self.full_f32.clone(), n_real * dim),
+                    BufferArg::from_raw_parts(outh.clone(), b * rerank_c),
                     b as u32,
                     dim as u32,
                     rerank_c as u32,
