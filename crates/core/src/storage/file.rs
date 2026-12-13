@@ -768,11 +768,7 @@ impl FileStorage {
                 | "LPT8"
                 | "LPT9"
         );
-        if is_reserved {
-            return true;
-        }
-
-        false
+        is_reserved
     }
 
     fn validate_item_name(name: &str) -> Result<()> {

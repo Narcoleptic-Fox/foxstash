@@ -3628,7 +3628,6 @@ impl HNSWIndex {
     /// and never read — so the parallel builder (the default) saturated every node to `m0=64`
     /// while faiss, at the same `M`, averages 25. Every hop then scans 2.5x more neighbours,
     /// which is where foxstash's extra ~32% of distance computations per query came from.
-    #[allow(clippy::too_many_arguments)]
     /// The parallel builder's adapter over [`select_neighbors_core`]. It supplies the graph
     /// access (a slice of `RwLock<ZeroNode>`) and the distance function, and nothing else.
     ///
