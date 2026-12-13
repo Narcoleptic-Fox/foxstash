@@ -4,10 +4,12 @@ use foxstash_gpu::{GpuFlatIndex, GpuIvfIndex};
 use std::time::Instant;
 
 fn read_f32(p: &str) -> Vec<f32> {
-    std::fs::read(p)
-        .unwrap()
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+    let bytes = std::fs::read(p).unwrap();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
