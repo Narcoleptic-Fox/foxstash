@@ -45,9 +45,11 @@
 
 use crate::{RagError, Result};
 use ndarray::{Array1, Array2};
+use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Value;
 use std::path::Path;
+use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
 /// ONNX Runtime-based embedder for text-to-vector conversion
@@ -71,6 +73,26 @@ pub struct OnnxEmbedder {
     embedding_dim: usize,
 }
 
+/// Process-wide ONNX Runtime environment. ort 2.0.0-rc.15 no longer keeps a
+/// global environment alive on its own: every session is built against an
+/// explicit [`Environment`], and the environment is dropped when the last handle
+/// goes. Holding it here keeps one runtime for the life of the process.
+static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
+
+/// The shared environment, created with defaults on first use if
+/// [`OnnxEmbedder::init_from`] was not called.
+fn environment() -> Result<&'static Environment> {
+    if let Some(env) = ENVIRONMENT.get() {
+        return Ok(env);
+    }
+    let env = ort::init().build().map_err(|e| {
+        RagError::EmbeddingError(format!("Failed to build ONNX Runtime environment: {}", e))
+    })?;
+    // A concurrent caller may have won the race; either environment is fine.
+    let _ = ENVIRONMENT.set(env);
+    Ok(ENVIRONMENT.get().expect("environment was just set"))
+}
+
 impl OnnxEmbedder {
     /// Initialize the ONNX Runtime from a specific shared library path.
     ///
@@ -90,7 +112,9 @@ impl OnnxEmbedder {
     ///
     /// # Errors
     ///
-    /// Returns `RagError::EmbeddingError` if the library cannot be loaded.
+    /// Returns `RagError::EmbeddingError` if the library cannot be loaded, or if
+    /// ONNX Runtime was already initialized (by an earlier `init_from` or by
+    /// creating an embedder).
     ///
     /// # Example
     ///
@@ -101,6 +125,13 @@ impl OnnxEmbedder {
     /// # Ok::<(), foxstash_core::RagError>(())
     /// ```
     pub fn init_from(lib_path: impl AsRef<Path>) -> Result<()> {
+        if ENVIRONMENT.get().is_some() {
+            return Err(RagError::EmbeddingError(
+                "ONNX Runtime is already initialized; call OnnxEmbedder::init_from once, \
+                 before creating any embedder"
+                    .to_string(),
+            ));
+        }
         let builder =
             ort::init_from(lib_path.as_ref().to_string_lossy().as_ref()).map_err(|e| {
                 RagError::EmbeddingError(format!(
@@ -109,7 +140,12 @@ impl OnnxEmbedder {
                     e
                 ))
             })?;
-        builder.commit();
+        let env = builder.build().map_err(|e| {
+            RagError::EmbeddingError(format!("Failed to build ONNX Runtime environment: {}", e))
+        })?;
+        ENVIRONMENT.set(env).map_err(|_| {
+            RagError::EmbeddingError("ONNX Runtime is already initialized".to_string())
+        })?;
         Ok(())
     }
 
@@ -142,7 +178,7 @@ impl OnnxEmbedder {
     /// ```
     pub fn new(model_path: impl AsRef<Path>, tokenizer_path: impl AsRef<Path>) -> Result<Self> {
         // Load the ONNX model
-        let session = Session::builder()
+        let session = Session::builder(environment()?)
             .map_err(|e| {
                 RagError::EmbeddingError(format!("Failed to create session builder: {}", e))
             })?
