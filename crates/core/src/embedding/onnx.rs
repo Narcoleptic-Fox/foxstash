@@ -48,7 +48,7 @@ use ndarray::{Array1, Array2};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Value;
 use std::path::Path;
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer};
 
 /// ONNX Runtime-based embedder for text-to-vector conversion
 ///
@@ -61,7 +61,6 @@ use tokenizers::Tokenizer;
 /// - Mean pooling over sequence dimension
 /// - L2 normalization (unit vectors)
 /// - Efficient batch processing with padding
-#[derive(Debug)]
 pub struct OnnxEmbedder {
     /// ONNX Runtime session
     session: Session,
@@ -69,6 +68,16 @@ pub struct OnnxEmbedder {
     tokenizer: Tokenizer,
     /// Embedding dimension (e.g., 384 for MiniLM-L6-v2)
     embedding_dim: usize,
+}
+
+// Written by hand because `Tokenizer` does not implement `Debug`.
+impl std::fmt::Debug for OnnxEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnnxEmbedder")
+            .field("session", &self.session)
+            .field("embedding_dim", &self.embedding_dim)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OnnxEmbedder {
@@ -162,7 +171,7 @@ impl OnnxEmbedder {
             })?;
 
         // Load the tokenizer
-        let tokenizer = Tokenizer::from_file(tokenizer_path.as_ref()).map_err(|e| {
+        let tokenizer = tokenizers::from_file(tokenizer_path.as_ref()).map_err(|e| {
             RagError::EmbeddingError(format!(
                 "Failed to load tokenizer from {:?}: {}",
                 tokenizer_path.as_ref(),
@@ -269,7 +278,8 @@ impl OnnxEmbedder {
         // Tokenize all texts
         let encodings = self
             .tokenizer
-            .encode_batch(texts.to_vec(), true)
+            .encode(texts, &EncodeOptions::default())
+            .wait()
             .map_err(|e| RagError::EmbeddingError(format!("Tokenization failed: {}", e)))?;
 
         // Get the maximum sequence length and pad all sequences
@@ -288,12 +298,15 @@ impl OnnxEmbedder {
         let mut attention_mask = Vec::with_capacity(batch_size * max_length);
 
         for encoding in &encodings {
-            let ids = encoding.get_ids();
-            let mask = encoding.get_attention_mask();
+            let ids = encoding.ids();
 
             // Add tokens
             input_ids.extend_from_slice(ids);
-            attention_mask.extend_from_slice(mask);
+            match encoding.attention_mask() {
+                Some(mask) => attention_mask.extend(mask.iter().map(|&m| u32::from(m))),
+                // No mask means nothing was padded, so every token is real.
+                None => attention_mask.extend(std::iter::repeat_n(1, ids.len())),
+            }
 
             // Pad to max_length
             let padding_length = max_length - ids.len();
